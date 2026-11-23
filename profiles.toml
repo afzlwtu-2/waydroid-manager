@@ -1,0 +1,15 @@
+# The personal Waydroid session stays outside manager control.
+[images]
+directory = "/var/lib/waydroid/images"
+
+[profiles.agent-a]
+instance = "wma"
+address = "192.168.231.10/24"
+width = 1280
+height = 720
+
+[profiles.agent-b]
+instance = "wmb"
+address = "192.168.232.10/24"
+width = 1920
+height = 1080

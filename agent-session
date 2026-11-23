@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Manage the private project handoff lock from a Linux shell."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+LOCK = ROOT / ".agent-session-lock"
+PROGRESS = ROOT / "PROGRESS.md"
+PROGRESS_SECTIONS = ("## Goal", "## Verification", "## Runtime ownership", "## Next step")
+
+
+@contextmanager
+def project_guard():
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, text, mode, directory):
+    fd, name = tempfile.mkstemp(prefix=".agent-tmp-", dir=ROOT)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+        os.fsync(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def read_owner():
+    try:
+        value = json.loads(LOCK.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    fields = ("agent_name", "agent_id", "chat_session_id", "chat_path", "project_path",
+              "created_utc")
+    if not isinstance(value, dict) or any(not isinstance(value.get(key), str) or
+                                         not value[key] for key in fields):
+        raise ValueError("invalid lock metadata; recover the owner before replacing it")
+    if value["project_path"] != str(ROOT):
+        raise ValueError("lock belongs to a different project")
+    return value
+
+
+def claim(args, owner, directory):
+    if not args.session_id or not args.agent_name:
+        raise ValueError("a session ID and agent name are required")
+    if owner and owner["chat_session_id"] == args.session_id:
+        if args.resume:
+            raise ValueError("this session already owns the lock")
+        return
+    if owner:
+        if args.resume != owner["chat_session_id"]:
+            raise ValueError("another session owns the lock; run inspect and recover the handoff")
+    elif args.resume:
+        raise ValueError("the previous lock disappeared; reread PROGRESS.md before claiming")
+
+    chat_path = args.chat_path
+    if chat_path is None and args.session_id == os.environ.get("CODEX_THREAD_ID"):
+        home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+        matches = [path for path in (home / "sessions").glob("*/*/*/*.jsonl")
+                   if path.stem.endswith("-" + args.session_id)]
+        if len(matches) == 1:
+            chat_path = str(matches[0])
+    if not chat_path:
+        raise ValueError("supply --chat-path with your transcript path or chat URL")
+    if "://" not in chat_path:
+        transcript = Path(chat_path).expanduser().resolve(strict=True)
+        if not transcript.is_file():
+            raise ValueError("chat path must identify a transcript file")
+        chat_path = str(transcript)
+
+    value = {
+        "agent_name": args.agent_name,
+        "agent_id": args.agent_id or args.session_id,
+        "chat_session_id": args.session_id,
+        "chat_path": chat_path,
+        "project_path": str(ROOT),
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    if owner:
+        value["resumed_from"] = {key: owner[key] for key in
+                                 ("agent_name", "agent_id", "chat_session_id", "chat_path")}
+    atomic_write(LOCK, json.dumps(value, indent=2) + "\n", 0o600, directory)
+
+
+def finish(args, owner, directory):
+    if owner is None or owner["chat_session_id"] != args.session_id:
+        raise ValueError("only the current lock owner can finish a handoff")
+    progress = args.draft.read_text(encoding="utf-8")
+    lines = progress.splitlines()
+    for heading in PROGRESS_SECTIONS:
+        if lines.count(heading) != 1:
+            raise ValueError(f"handoff needs one {heading} section")
+        start = lines.index(heading) + 1
+        end = next((index for index in range(start, len(lines))
+                    if lines[index].startswith("## ")), len(lines))
+        if not any(line.strip() for line in lines[start:end]):
+            raise ValueError(f"empty handoff section: {heading}")
+    atomic_write(PROGRESS, progress.rstrip() + "\n", 0o644, directory)
+    LOCK.unlink()
+    os.fsync(directory)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("inspect")
+    claim_parser = commands.add_parser("claim")
+    claim_parser.add_argument("--agent-name", default="Codex")
+    claim_parser.add_argument("--agent-id")
+    claim_parser.add_argument("--chat-path")
+    claim_parser.add_argument("--resume", metavar="RECOVERED_SESSION_ID",
+                              help="replace this exact owner after recovering its inactive session")
+    finish_parser = commands.add_parser("finish")
+    finish_parser.add_argument("draft", type=Path, help="completed PROGRESS.md draft")
+    for command in (claim_parser, finish_parser):
+        command.add_argument("--session-id", default=os.environ.get("CODEX_THREAD_ID"))
+    args = parser.parse_args()
+
+    try:
+        with project_guard() as directory:
+            owner = read_owner()
+            if args.command == "inspect":
+                print(json.dumps(owner, indent=2))
+            elif args.command == "claim":
+                claim(args, owner, directory)
+            else:
+                finish(args, owner, directory)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"agent-session: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
