@@ -163,6 +163,8 @@ def main():
     adb = commands.add_parser("adb", help="connect or run an ADB command against a profile")
     adb.add_argument("profile")
     adb.add_argument("arguments", nargs=argparse.REMAINDER)
+    mcp = commands.add_parser("mcp", help="serve local MCP tools over stdio")
+    mcp.add_argument("--profile", help="expose a single named profile to this client")
     args = parser.parse_args()
     try:
         images, profiles = load_profiles(args.config)
@@ -194,6 +196,15 @@ def main():
             if args.json:
                 print(json.dumps(states))
             return 0
+        if args.command == "mcp":
+            uv = shutil.which("uv")
+            if not uv:
+                raise ValueError("install uv to run the Waydroid Manager MCP server")
+            command = [uv, "run", "--script", str(ROOT / "wm-mcp.py"), str(args.config.resolve())]
+            if name:
+                command.extend(("--profile", name))
+            os.execv(uv, command)
+
         profile = profiles[name]
         backend = profile.backend
         if args.command in ("start", "restart"):

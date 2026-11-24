@@ -50,3 +50,31 @@ starting user's `PATH`, each profile gets a private host ADB server for
 The backend uses the installed Waydroid LXC templates and requires a Linux
 systemd host with cgroup v2, Binder, LXC, `ip`, `nft`, `dnsmasq`, `slirp4netns`,
 `sudo` and Python 3.11 or newer. Install Android Platform Tools for `adb`.
+
+## MCP for AI agents
+
+Run `./wmctl mcp` as a local stdio MCP server. It uses the official Python MCP
+SDK through [uv](https://docs.astral.sh/uv/). Configure an MCP client to launch
+it with the same Wayland environment and `PATH` as your desktop session.
+Lifecycle tools use noninteractive `sudo`, so the client needs the same
+authorization as an unattended `wmctl start`.
+
+Example client configuration for an agent assigned to one instance.
+
+```json
+{
+  "mcpServers": {
+    "waydroid": {
+      "command": "/absolute/path/to/waydroid-manager/wmctl",
+      "args": ["mcp", "--profile", "agent-a"]
+    }
+  }
+}
+```
+
+Leave out `--profile` to expose all profiles in the selected configuration.
+The server offers profile discovery and lifecycle controls, Android shell
+commands, PNG screenshots and APK installation. Use `android_shell` with
+`input` or `am` to interact with Android apps. Set `adb_public_key` for
+unattended access and set the client's tool timeout to at least 200 seconds
+for cold boots.
