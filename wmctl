@@ -453,7 +453,7 @@ def main():
     plan.add_argument("profile", nargs="?")
     doctor = commands.add_parser("doctor", help="check host prerequisites without starting Waydroid")
     doctor.add_argument("profile", nargs="?")
-    status = commands.add_parser("status", help="show runtime state and ADB addresses")
+    status = commands.add_parser("status", help="show runtime, display, media audio and ADB state")
     status.add_argument("profile", nargs="?")
     status.add_argument("--json", action="store_true", help="emit machine-readable profile state")
     for command, help_text in (
@@ -583,6 +583,25 @@ def main():
                 reserved_by = wmlease.owner(profile.instance) if profile.testing else None
                 size = runtime.display_size(profile.backend) if active == "active" else None
                 width, height = size or (profile.width, profile.display_height)
+                display_source = "runtime" if size else "configured"
+                rotation = percent = muted = None
+                if active == "active":
+                    android = partial(runtime.guest, profile.backend)
+                    try:
+                        width, height, rotation = wmandroid.display_state(android)
+                        display_source = "android"
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        pass
+                    try:
+                        percent, _, _ = wmandroid.media_volume(android)
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        pass
+                    try:
+                        muted = wmandroid.media_muted(android)
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        pass
+                orientation = ("square" if width == height else
+                               "landscape" if width > height else "portrait") if height else None
                 can_size = height is not None and height <= 9999
                 available = profile.testing and active == "inactive" and reserved_by is None and can_size
                 if args.json:
@@ -593,6 +612,9 @@ def main():
                                    "adb_target": target, "configured_width": profile.width,
                                    "configured_height": profile.height,
                                    "width": width, "height": height,
+                                   "orientation": orientation, "rotation": rotation,
+                                   "display_source": display_source,
+                                   "volume_percent": percent, "muted": muted,
                                    "headless": (profile.backend.runtime / "wayland").is_dir()
                                    if active == "active" else profile.headless})
                 else:
@@ -604,7 +626,15 @@ def main():
                                        f"in use ({reserved_by})" if reserved_by else "in use")
                     if profile.disposable:
                         slot += "\tdisposable"
-                    print(f"{profile.name}\t{active} ({substate})\t{target}{slot}")
+                    display = f"{width}x{height} {orientation}" if height else "display unavailable"
+                    if display_source != "android":
+                        display += f" ({display_source})"
+                    audio = f"media {percent}%" if percent is not None else "media unavailable"
+                    if muted is True or percent == 0:
+                        audio += " (muted)"
+                    elif percent is not None and muted is None:
+                        audio += " (mute unknown)"
+                    print(f"{profile.name}\t{active} ({substate})\t{target}\t{display}\t{audio}{slot}")
             if args.json:
                 print(json.dumps(states))
             return 0

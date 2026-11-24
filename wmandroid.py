@@ -74,6 +74,33 @@ def start_headless(instance, binary, width, height, account):
     return display, child
 
 
+def display_state(guest):
+    result = guest("dumpsys", "display")
+    # WindowManager's override contains the current logical size after rotation
+    # and wm size changes. Restrict the query to Android's default display.
+    for field in ("mOverrideDisplayInfo", "mBaseDisplayInfo"):
+        for line in result.splitlines():
+            if field + "=DisplayInfo{" not in line or not re.search(r'\bdisplayId 0\b', line):
+                continue
+            size = re.search(r"\breal (\d+) x (\d+)", line)
+            rotation = re.search(r"\brotation ([0-3])\b", line)
+            if size and rotation:
+                width, height = map(int, size.groups())
+                if width > 0 and height > 0:
+                    return width, height, int(rotation[1]) * 90
+    raise RuntimeError("Android did not report its current display size and rotation.")
+
+
+def media_muted(guest):
+    result = guest("dumpsys", "audio")
+    stream = re.search(r"^- STREAM_MUSIC:\s*\n(.*?)(?=^- STREAM_|\Z)",
+                       result, re.MULTILINE | re.DOTALL)
+    match = re.search(r"\bMuted: (true|false)\b", stream[1]) if stream else None
+    if not match:
+        raise RuntimeError("Android did not report its media mute state.")
+    return match[1] == "true"
+
+
 def media_volume(guest, percent=None):
     command = ("cmd", "media_session", "volume", "--stream", "3")
 

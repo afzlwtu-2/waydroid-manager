@@ -195,6 +195,67 @@ class RootTests(unittest.TestCase):
         self.assertEqual(guest.call_count, 4)
 
 
+class StatusTests(unittest.TestCase):
+    def test_display_prefers_rotated_override_on_default_display(self):
+        guest = Mock(return_value='''
+ mBaseDisplayInfo=DisplayInfo{displayId 0, real 480 x 1048, rotation 0}
+ mOverrideDisplayInfo=DisplayInfo{displayId 2, real 800 x 600, rotation 0}
+ mOverrideDisplayInfo=DisplayInfo{displayId 0, real 1048 x 480, rotation 1}
+''')
+        self.assertEqual(wmandroid.display_state(guest), (1048, 480, 90))
+
+    def test_media_mute_ignores_other_streams(self):
+        guest = Mock(return_value='''- STREAM_RING:
+   Muted: false
+- STREAM_MUSIC:
+   Muted: true
+   Current: 40000000 (default): 5
+- STREAM_ALARM:
+   Muted: false
+''')
+        self.assertTrue(wmandroid.media_muted(guest))
+        guest.return_value = "- STREAM_RING:\n   Muted: true\n"
+        with self.assertRaises(RuntimeError):
+            wmandroid.media_muted(guest)
+
+    def test_status_reports_live_state_and_survives_unavailable_android(self):
+        cli = runpy.run_path(str(ROOT / "wmctl"))
+        for state in ("live", "unavailable", "stopped"):
+            for as_json in (False, True):
+                with self.subTest(state=state, json=as_json), \
+                        patch.object(sys, "argv", ["wmctl", "status", "agent-1"] +
+                                     (["--json"] if as_json else [])), \
+                        patch("os.getuid", return_value=1000), \
+                        patch("wmruntime.systemd_status", return_value=(
+                            "inactive" if state == "stopped" else "active", "running", "")), \
+                        patch("wmruntime.display_size", return_value=(480, 1048)), \
+                        patch("wmworkarea.height", return_value=1048), \
+                        patch("wmandroid.display_state", return_value=(1048, 480, 90),
+                              side_effect=RuntimeError("booting") if state == "unavailable" else None) as display, \
+                        patch("wmandroid.media_volume", return_value=(33, 5, 15),
+                              side_effect=subprocess.TimeoutExpired("query", 6)
+                              if state == "unavailable" else None) as volume, \
+                        patch("wmandroid.media_muted", return_value=True,
+                              side_effect=RuntimeError("booting") if state == "unavailable" else None), \
+                        redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cli["main"](), 0)
+                    if as_json:
+                        row, = json.loads(output.getvalue())
+                        self.assertEqual(row["display_source"],
+                                         {"live": "android", "unavailable": "runtime",
+                                          "stopped": "configured"}[state])
+                        self.assertEqual(row["orientation"], "landscape" if state == "live" else "portrait")
+                        self.assertEqual(row["rotation"], 90 if state == "live" else None)
+                        self.assertEqual(row["volume_percent"], 33 if state == "live" else None)
+                        self.assertEqual(row["muted"], True if state == "live" else None)
+                    else:
+                        self.assertIn("1048x480 landscape\tmedia 33% (muted)" if state == "live"
+                                      else "media unavailable", output.getvalue())
+                    if state == "stopped":
+                        display.assert_not_called()
+                        volume.assert_not_called()
+
+
 class AudioTests(unittest.TestCase):
     def test_live_mute_sets_zero_instead_of_reading_current_level(self):
         cli = runpy.run_path(str(ROOT / "wmctl"))

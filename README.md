@@ -35,6 +35,13 @@ configured outer window gaps. Set `WMCTL_WORKAREA_HEIGHT` on a host without
 a measurable desktop work area. Use `wmctl status` to see whether a testing
 profile is available or reserved.
 
+`wmctl status` also shows the live Android resolution and orientation, Media
+volume percentage, and mute state. Stopped profiles show their configured size
+and unavailable audio. If Android cannot be queried, display sizes are labeled
+`runtime` or `configured` and audio is marked unavailable. `status --json`
+includes `orientation`, `rotation` (degrees), `display_source`, `volume_percent`,
+and `muted`; unavailable audio and rotation values are `null`.
+
 Start `agent-2` the same way while `agent-1` is running. Use `./wmctl restart
 agent-1` to apply configuration changes and keep the profile's Android data.
 A running profile restarts in its current display mode unless you specify
