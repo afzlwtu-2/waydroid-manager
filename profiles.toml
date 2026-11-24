@@ -21,5 +21,6 @@ instance = "wmhome"
 address = "192.168.233.10/24"
 width = 1280
 height = 720
+headless = false
 imported_stock = true
 adb_public_key = "~/.android/adbkey.pub"

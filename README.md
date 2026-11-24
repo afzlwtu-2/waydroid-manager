@@ -63,10 +63,14 @@ and Android running. `attach` can reconnect to the same display on the
 desktop. Headless startup authorizes the configured ADB key, or selects the
 desktop user's key and creates a manager key when needed.
 
+For a windowed profile, `attach` wakes the native Wayland window. Switch a
+running headless profile to a native window with `wmctl restart PROFILE --window`.
+
 ## Personal Waydroid
 
-`wmctl start personal` opens the imported personal profile. On another
-installation, `wmctl import-stock personal` registers and clones its stopped
+`wmctl start personal` opens the imported personal profile in a native
+Wayland window. On another installation, `wmctl import-stock personal`
+registers and clones its stopped
 Waydroid profile using filesystem reflinks. It carries forward Android data,
 stock overlays and custom properties while keeping the original storage
 available for rollback.

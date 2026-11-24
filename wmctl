@@ -259,6 +259,20 @@ def adb_environment(instance):
     return env
 
 
+def show_native_window(instance):
+    # Waydroid refreshes the compositor after switching back to its full UI.
+    shell = """set -e
+input keyevent KEYCODE_WAKEUP
+if [ "$(getprop waydroid.active_apps)" != Waydroid ]; then
+    setprop waydroid.active_apps Waydroid
+    cmd statusbar expand-notifications
+    cmd statusbar collapse
+fi
+"""
+    runtime.run(*runtime.sudo_command(),
+                *instance.lxc_command("attach", "--clear-env", "--", "/system/bin/sh", "-c", shell))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "profiles.toml")
@@ -302,7 +316,7 @@ def main():
         mode.add_argument("--window", dest="headless", action="store_false")
         create.set_defaults(headless=True)
         create.add_argument("--adb-public-key")
-    commands.add_parser("attach", help="open an interactive Android viewer").add_argument("profile")
+    commands.add_parser("attach", help="show the native window or open a headless viewer").add_argument("profile")
     guard = commands.add_parser("install-agent-guard",
                                 help="install commands that direct agents to wmctl")
     guard.add_argument("--system", action="store_true",
@@ -432,10 +446,14 @@ def main():
             active, _, target = runtime.systemd_status(backend)
             if active != "active" or not target:
                 raise ValueError(f"{profile.name} is stopped or still starting")
+            if args.command == "attach":
+                runtime.wayland_socket()
+                if not (backend.runtime / "wayland").is_dir():
+                    show_native_window(backend)
+                    print(f"{profile.name} uses its native Wayland window.")
+                    return 0
             env = adb_environment(backend)
             if args.command in ("attach", "shell"):
-                if args.command == "attach":
-                    runtime.wayland_socket()
                 runtime.run("adb", "connect", target, capture_output=True, env=env)
                 runtime.run("adb", "-s", target, "get-state", capture_output=True, env=env)
             if args.command == "attach":
