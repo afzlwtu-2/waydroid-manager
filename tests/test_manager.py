@@ -1,4 +1,5 @@
 from contextlib import nullcontext, redirect_stdout
+import importlib.util
 import io
 from ipaddress import IPv4Address, IPv4Network
 import json
@@ -17,6 +18,8 @@ import wmandroid
 import wmlease
 import wmruntime
 import wmworkarea
+
+HAS_MCP = importlib.util.find_spec("mcp") is not None
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -403,6 +406,179 @@ class HandoffTests(unittest.TestCase):
         for process in processes:
             process.communicate(timeout=10)
         self.assertEqual(sorted(process.returncode for process in processes), [0, 1])
+
+
+@unittest.skipUnless(HAS_MCP, "mcp package requires uv")
+class McpTests(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(TemporaryDirectory())
+        self.root = Path(temporary)
+        self.config = self.root / "profiles.toml"
+        self.config.write_text('[images]\ndirectory = "/var/lib/waydroid/images"\n')
+        self.enterContext(patch("wmlease.lock_path", side_effect=lambda name: self.root / f"{name}.lock"))
+        spec = importlib.util.spec_from_file_location("wm_mcp", ROOT / "wm-mcp.py")
+        self.wm_mcp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.wm_mcp)
+
+    def make_fake_wmctl(self, profiles, *, start_gate=None, fail_start=()):
+        calls = []
+
+        async def fake_run_process(command, **_kwargs):
+            subcommand = command[3]
+            calls.append(tuple(command[3:]))
+            if subcommand == "status":
+                selected = [command[5]] if len(command) > 5 else list(profiles)
+                payload = []
+                for name in selected:
+                    row = dict(profiles[name])
+                    reserved_by = wmlease.owner(row["instance"])
+                    row["reserved_by"] = reserved_by
+                    row["available"] = row["testing"] and row["state"] == "inactive" and not reserved_by
+                    payload.append(row)
+                return subprocess.CompletedProcess(command, 0, json.dumps(payload).encode(), b"")
+            if subcommand == "start":
+                name = command[4]
+                if start_gate is not None:
+                    start_gate["entered"].append(name)
+                    if len(start_gate["entered"]) >= start_gate["target"]:
+                        start_gate["event"].set()
+                    await start_gate["event"].wait()
+                if name in fail_start:
+                    return subprocess.CompletedProcess(command, 1, b"", f"{name} boot failed".encode())
+                profiles[name]["state"] = "active"
+                return subprocess.CompletedProcess(command, 0, f"{name} is ready".encode(), b"")
+            if subcommand == "stop":
+                name = command[4]
+                profiles[name]["state"] = "inactive"
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+            if subcommand == "adb":
+                name = command[4]
+                if command[5:] == ["get-state"]:
+                    return subprocess.CompletedProcess(command, 0, b"device\n", b"")
+                return subprocess.CompletedProcess(command, 0, f"{name}:{' '.join(command[5:])}".encode(), b"")
+            raise AssertionError(f"unexpected wmctl invocation: {command}")
+
+        return fake_run_process, calls
+
+    @staticmethod
+    def sample_profiles(names, *, disposable=()):
+        return {
+            name: {
+                "profile": name,
+                "instance": f"inst{index}",
+                "testing": True,
+                "disposable": name in disposable,
+                "state": "inactive",
+                "adb_target": f"192.168.233.{10 + index}:5555",
+                "width": 1280,
+                "height": 720,
+                "headless": True,
+            }
+            for index, name in enumerate(names, start=1)
+        }
+
+    def test_testing_server_allows_five_concurrent_sessions_and_selective_release(self):
+        import anyio
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        profiles = self.sample_profiles(["p1", "p2", "p3", "p4", "p5", "p6"])
+        start_gate = {"entered": [], "target": 2, "event": anyio.Event()}
+        fake_run, calls = self.make_fake_wmctl(profiles, start_gate=start_gate)
+        server = self.wm_mcp.server_for(self.config, None, "agy")
+
+        async def scenario():
+            # Two claims on distinct profiles run in parallel without serializing on one lock.
+            claimed = {}
+
+            async def claim_one(name):
+                claimed[name] = await server.call_tool("waydroid_claim", {"profile": name})
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(claim_one, "p1")
+                group.start_soon(claim_one, "p2")
+
+            self.assertEqual(sorted(start_gate["entered"]), ["p1", "p2"])
+            self.assertEqual(claimed["p1"].structured_content["adb_target"], "192.168.233.11:5555")
+            self.assertEqual(claimed["p2"].structured_content["adb_target"], "192.168.233.12:5555")
+
+            # Claim up to the 5-session cap and verify actions across multiple claimed profiles.
+            for name in ("p3", "p4", "p5"):
+                result = await server.call_tool("waydroid_claim", {"profile": name})
+                self.assertEqual(result.structured_content["profile"], name)
+
+            for name in ("p1", "p5"):
+                shell_result = await server.call_tool("android_shell", {"profile": name, "command": "id"})
+                self.assertIn(f"{name}:shell -T id", shell_result.content[0].text)
+
+            with self.assertRaisesRegex(ToolError, "Claim a test profile first"):
+                await server.call_tool("android_shell", {"profile": "p6", "command": "id"})
+
+            # A 6th distinct claim (named or unnamed) is blocked, while re-claiming p1 still works.
+            with self.assertRaisesRegex(ToolError, "5 claimed profiles"):
+                await server.call_tool("waydroid_claim", {"profile": "p6"})
+            with self.assertRaisesRegex(ToolError, "5 claimed profiles"):
+                await server.call_tool("waydroid_claim", {})
+            reclaimed = await server.call_tool("waydroid_claim", {"profile": "p1"})
+            self.assertEqual(reclaimed.structured_content["profile"], "p1")
+
+            # Selective release frees one slot without stopping the remaining four.
+            released = await server.call_tool("waydroid_release", {"profile": "p3"})
+            self.assertEqual(released.content[0].text, "p3 released.")
+            self.assertIsNone(wmlease.owner("inst3"))
+            self.assertEqual(wmlease.owner("inst1"), "agy")
+            self.assertEqual(profiles["p1"]["state"], "active")
+            self.assertEqual(profiles["p3"]["state"], "inactive")
+
+            sixth = await server.call_tool("waydroid_claim", {"profile": "p6"})
+            self.assertEqual(sixth.structured_content["profile"], "p6")
+
+            # Omitting profile releases all five active reservations.
+            bulk = await server.call_tool("waydroid_release", {})
+            for name in ("p1", "p2", "p4", "p5", "p6"):
+                self.assertIn(name, bulk.content[0].text)
+                self.assertEqual(profiles[name]["state"], "inactive")
+            for idx in range(1, 7):
+                self.assertIsNone(wmlease.owner(f"inst{idx}"))
+
+            empty = await server.call_tool("waydroid_release", {})
+            self.assertEqual(empty.content[0].text, "No profile is reserved.")
+            with self.assertRaisesRegex(ToolError, "not reserved"):
+                await server.call_tool("waydroid_release", {"profile": "p6"})
+
+        with patch.object(self.wm_mcp.anyio, "run_process", side_effect=fake_run):
+            anyio.run(scenario)
+        self.assertIn(("stop", "p3"), calls)
+
+    def test_unnamed_claims_failed_boot_and_lifespan_cleanup(self):
+        import anyio
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        profiles = self.sample_profiles(["p1", "p2", "broken", "disp"], disposable=("broken", "disp"))
+        fake_run, _ = self.make_fake_wmctl(profiles, fail_start=("broken",))
+        server = self.wm_mcp.server_for(self.config, None, "agy")
+
+        async def scenario():
+            async with server._lowlevel_server.lifespan(server._lowlevel_server):
+                with self.assertRaisesRegex(ToolError, "broken boot failed"):
+                    await server.call_tool("waydroid_claim", {"profile": "broken"})
+                self.assertIsNone(wmlease.owner("inst3"))
+
+                first = await server.call_tool("waydroid_claim", {})
+                second = await server.call_tool("waydroid_claim", {})
+                self.assertEqual(first.structured_content["profile"], "p1")
+                self.assertEqual(second.structured_content["profile"], "p2")
+                # Failed boot and disposable profile do not block or satisfy unnamed claim.
+                with self.assertRaisesRegex(ToolError, "No requested test profile"):
+                    await server.call_tool("waydroid_claim", {})
+
+            # Exiting server lifespan stops and unlocks every remaining reservation.
+            self.assertEqual(profiles["p1"]["state"], "inactive")
+            self.assertEqual(profiles["p2"]["state"], "inactive")
+            self.assertIsNone(wmlease.owner("inst1"))
+            self.assertIsNone(wmlease.owner("inst2"))
+
+        with patch.object(self.wm_mcp.anyio, "run_process", side_effect=fake_run):
+            anyio.run(scenario)
 
 
 if __name__ == "__main__":

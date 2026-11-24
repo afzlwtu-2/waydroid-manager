@@ -183,11 +183,13 @@ it with the same Wayland environment and `PATH` as your desktop session.
 Lifecycle tools use noninteractive `sudo`, so the client needs the same
 authorization as an unattended `wmctl start`.
 
-Register `wmctl mcp --testing AGENT_NAME` for shared Android testing.
+Register `wmctl mcp --testing AGENT_NAME` for shared Android testing. Up to five
+test profiles can be claimed and used concurrently by the same client.
 For a fresh instance, call `waydroid_add_profile` with a task-specific
 `profile` name and `disposable: true`, then pass that name to
 `waydroid_claim`. Use its returned serial explicitly for ADB and Flutter.
-When the task is complete, call `waydroid_release` and then
+When a profile is no longer needed, call `waydroid_release` with its `profile`
+name (or omit `profile` to release all claimed profiles) and then
 `waydroid_delete_profile` with the same name. Reload an already-running
 MCP connection to discover the new tool.
 

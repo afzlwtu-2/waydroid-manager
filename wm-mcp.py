@@ -22,6 +22,7 @@ import wmlease
 
 WMCTL = Path(__file__).resolve().with_name("wmctl")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+MAX_TESTING_SESSIONS = 5
 Orientation = Literal["portrait", "landscape"]
 
 
@@ -44,8 +45,13 @@ def command_text(output):
 
 
 def server_for(config, allowed_profile, testing_agent):
-    gate = anyio.Lock()
-    reservation = None
+    state_gate = anyio.Lock()
+    reservations: dict[str, int] = {}
+    claiming: set[str] = set()
+    profile_locks: dict[str, anyio.Lock] = {}
+
+    def profile_gate(profile):
+        return profile_locks.setdefault(profile, anyio.Lock())
 
     @asynccontextmanager
     async def lifespan(_server):
@@ -53,18 +59,19 @@ def server_for(config, allowed_profile, testing_agent):
             yield
         finally:
             with anyio.CancelScope(shield=True):
-                async with gate:
-                    await release(stop_required=False)
+                await release(stop_required=False)
 
     mcp = MCPServer(
         "Waydroid Manager",
         lifespan=lifespan,
         instructions=(
+            f"Up to {MAX_TESTING_SESSIONS} test profiles can be claimed and used in parallel. "
             "For a fresh Android instance, call waydroid_add_profile with your own profile name "
             "and disposable=true. Pass that name to waydroid_claim and use its ADB serial. "
-            "Call waydroid_release when done, then waydroid_delete_profile with the same name "
-            "to remove the disposable instance and its data. Persistent testing profiles can also "
-            "be claimed and released."
+            "Call waydroid_release with the profile name (or omit it to release all claimed "
+            "profiles) when done, then waydroid_delete_profile with the same name to remove the "
+            "disposable instance and its data. Persistent testing profiles can also be claimed "
+            "and released."
             if testing_agent else
             "List managed profiles, then choose a profile for every Android action."
         ),
@@ -73,8 +80,8 @@ def server_for(config, allowed_profile, testing_agent):
     def check_profile(profile):
         if allowed_profile is not None and profile != allowed_profile:
             raise ToolError(f"This server exposes only {allowed_profile!r}.")
-        if testing_agent and (reservation is None or profile != reservation[0]):
-            raise ToolError("Claim a test profile first and use the profile returned by waydroid_claim.")
+        if testing_agent and profile not in reservations:
+            raise ToolError("Claim a test profile first and use a profile returned by waydroid_claim.")
 
     async def wmctl(*args, timeout=45, check=True):
         command = [WMCTL, "--config", config, *args]
@@ -95,19 +102,54 @@ def server_for(config, allowed_profile, testing_agent):
         result = await wmctl("status", "--json", *selected, timeout=15)
         return json.loads(result.stdout)
 
-    async def release(*, stop_required):
-        nonlocal reservation
-        if reservation is None:
-            return None
-        profile, fd = reservation
-        try:
-            await wmctl("stop", profile, timeout=50, check=stop_required)
-        except ToolError:
-            if stop_required:
-                raise
-        os.close(fd)
-        reservation = None
-        return profile
+    async def release_one(profile, *, stop_required):
+        async with profile_gate(profile):
+            async with state_gate:
+                fd = reservations.get(profile)
+            if fd is None:
+                return None
+            try:
+                await wmctl("stop", profile, timeout=50, check=stop_required)
+            except ToolError:
+                if stop_required:
+                    raise
+            async with state_gate:
+                current_fd = reservations.pop(profile, None)
+                if current_fd is not None:
+                    os.close(current_fd)
+            return profile
+
+    async def release(profile=None, *, stop_required):
+        if profile is not None:
+            async with state_gate:
+                if profile not in reservations:
+                    raise ToolError(f"{profile} is not reserved by this client.")
+            released = await release_one(profile, stop_required=stop_required)
+            return [released] if released else []
+        async with state_gate:
+            targets = list(reservations)
+        if not targets:
+            return []
+        released = []
+        errors = []
+
+        async def run_release(name):
+            try:
+                result = await release_one(name, stop_required=stop_required)
+            except ToolError as error:
+                errors.append(error)
+            else:
+                if result is not None:
+                    released.append(result)
+
+        async with anyio.create_task_group() as group:
+            for name in targets:
+                group.start_soon(run_release, name)
+        if errors:
+            if len(errors) == 1:
+                raise errors[0]
+            raise ToolError("; ".join(str(error) for error in errors))
+        return released
 
     async def adb(profile, *args, timeout=45):
         state = await wmctl("adb", profile, "get-state", timeout=10, check=False)
@@ -127,29 +169,31 @@ def server_for(config, allowed_profile, testing_agent):
         return {"profiles": [profile for profile in profiles if not testing_agent or profile["testing"]]}
 
     if testing_agent:
-        @mcp.tool(structured_output=True)
-        async def waydroid_claim(profile: str | None = None, headless: bool = True,
-                                 width: int | None = None, height: int | None = None,
-                                 orientation: Orientation | None = None,
-                                 volume: int | None = None) -> dict[str, str | int | bool]:
-            """Reserve and boot a free test profile. Pass the exact name for a disposable profile."""
-            nonlocal reservation
-            options = launch_options(headless, width, height, orientation, volume)
-            async with gate:
-                if reservation is not None:
-                    if profile not in (None, reservation[0]):
-                        raise ToolError(f"Release {reservation[0]} before claiming another profile.")
-                    status, = await get_status(reservation[0])
-                    if status["state"] == "inactive":
-                        await wmctl("start", reservation[0], *options, timeout=255)
-                        status, = await get_status(reservation[0])
-                    elif width is not None or height is not None or orientation:
-                        raise ToolError("Use waydroid_profile_action restart to resize the running test profile.")
-                    elif volume is not None:
-                        raise ToolError("Use waydroid_volume to change audio on the running test profile.")
-                    return {key: status[key] for key in ("profile", "adb_target", "width", "height", "headless")}
+        async def refresh_claimed(name, options, width, height, orientation, volume):
+            status, = await get_status(name)
+            if status["state"] == "inactive":
+                await wmctl("start", name, *options, timeout=255)
+                status, = await get_status(name)
+            elif width is not None or height is not None or orientation:
+                raise ToolError("Use waydroid_profile_action restart to resize the running test profile.")
+            elif volume is not None:
+                raise ToolError("Use waydroid_volume to change audio on the running test profile.")
+            return {key: status[key] for key in ("profile", "adb_target", "width", "height", "headless")}
+
+        async def reserve_candidate(profile, height):
+            async with state_gate:
+                if profile is not None and profile in reservations:
+                    return None
+                if len(reservations) + len(claiming) >= MAX_TESTING_SESSIONS:
+                    active = ", ".join(sorted(set(reservations) | claiming))
+                    raise ToolError(
+                        f"Release one of the {MAX_TESTING_SESSIONS} claimed profiles ({active}) "
+                        "before claiming another."
+                    )
                 for candidate in await get_status():
                     name = candidate["profile"]
+                    if name in reservations or name in claiming:
+                        continue
                     free = candidate["testing"] and candidate["state"] == "inactive" and not candidate["reserved_by"]
                     if (not free or (profile is not None and profile != name)
                             or (profile is None and candidate["disposable"])
@@ -163,22 +207,52 @@ def server_for(config, allowed_profile, testing_agent):
                                         if row["profile"] == name and row["instance"] == candidate["instance"]),
                                        None)
                         if current is None or not current["testing"] or current["state"] != "inactive":
-                            continue
-                        await wmctl("start", name, *options, timeout=255)
-                        reservation = name, fd
-                        current, = await get_status(name)
-                        return {key: current[key] for key in ("profile", "adb_target", "width", "height", "headless")}
-                    finally:
-                        if reservation is None:
                             os.close(fd)
+                            continue
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    claiming.add(name)
+                    return name, fd
                 raise ToolError("No requested test profile is available. Use waydroid_profiles to check availability.")
 
+        async def boot_claimed(name, fd, options):
+            try:
+                await wmctl("start", name, *options, timeout=255)
+                async with state_gate:
+                    reservations[name] = fd
+                current, = await get_status(name)
+                return {key: current[key] for key in ("profile", "adb_target", "width", "height", "headless")}
+            finally:
+                with anyio.CancelScope(shield=True):
+                    async with state_gate:
+                        claiming.discard(name)
+                        if name not in reservations:
+                            os.close(fd)
+
+        @mcp.tool(structured_output=True)
+        async def waydroid_claim(profile: str | None = None, headless: bool = True,
+                                 width: int | None = None, height: int | None = None,
+                                 orientation: Orientation | None = None,
+                                 volume: int | None = None) -> dict[str, str | int | bool]:
+            """Reserve and boot a free test profile (up to 5 concurrently). Pass the exact name for a disposable profile."""
+            options = launch_options(headless, width, height, orientation, volume)
+            if profile is not None:
+                async with profile_gate(profile):
+                    reserved = await reserve_candidate(profile, height)
+                    if reserved is None:
+                        return await refresh_claimed(profile, options, width, height, orientation, volume)
+                    name, fd = reserved
+                    return await boot_claimed(name, fd, options)
+            name, fd = await reserve_candidate(None, height)
+            async with profile_gate(name):
+                return await boot_claimed(name, fd, options)
+
         @mcp.tool()
-        async def waydroid_release() -> str:
-            """Stop this client's test profile and release its reservation. Delete disposable profiles explicitly."""
-            async with gate:
-                profile = await release(stop_required=True)
-                return f"{profile} released." if profile else "No profile is reserved."
+        async def waydroid_release(profile: str | None = None) -> str:
+            """Stop and release one claimed test profile, or all claimed profiles when profile is omitted. Delete disposable profiles explicitly."""
+            released = await release(profile, stop_required=True)
+            return f"{', '.join(released)} released." if released else "No profile is reserved."
 
     @mcp.tool()
     async def waydroid_profile_action(profile: str, action: Literal["start", "stop", "restart"],
@@ -186,8 +260,9 @@ def server_for(config, allowed_profile, testing_agent):
                                       height: int | None = None, orientation: Orientation | None = None,
                                       volume: int | None = None) -> str:
         """Start, stop or restart a profile. Start and restart accept display options and media volume (0–100)."""
-        async with gate:
-            check_profile(profile)
+        async with profile_gate(profile):
+            async with state_gate:
+                check_profile(profile)
             if action == "stop" and volume is not None:
                 raise ToolError("Set volume on a start or restart, or use waydroid_volume.")
             options = launch_options(headless, width, height, orientation, volume) if action != "stop" else ()
@@ -197,8 +272,9 @@ def server_for(config, allowed_profile, testing_agent):
     @mcp.tool()
     async def waydroid_volume(profile: str, volume: int | None = None) -> str:
         """Read Android media volume, or set it to 0–100 percent. Set 0 to mute."""
-        async with gate:
-            check_profile(profile)
+        async with profile_gate(profile):
+            async with state_gate:
+                check_profile(profile)
             level = (str(volume),) if volume is not None else ()
             result = await wmctl("volume", profile, *level)
         return command_text(result.stdout)
@@ -217,39 +293,38 @@ def server_for(config, allowed_profile, testing_agent):
                 options.append("--testing")
             if disposable:
                 options.append("--disposable")
-            async with gate:
-                result = await wmctl("add", *options, "--", profile)
+            result = await wmctl("add", *options, "--", profile)
             return command_text(result.stdout)
 
         @mcp.tool()
         async def waydroid_rename_profile(profile: str, new_name: str) -> str:
             """Rename an unreserved profile and preserve its Android data and endpoint."""
             options = ("--testing-only",) if testing_agent else ()
-            async with gate:
-                result = await wmctl("rename", *options, "--", profile, new_name)
+            result = await wmctl("rename", *options, "--", profile, new_name)
             return command_text(result.stdout)
 
         @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
         async def waydroid_delete_profile(profile: str) -> str:
             """Permanently delete a stopped, released disposable profile and its Android data."""
             options = ("--testing-only",) if testing_agent else ()
-            async with gate:
-                result = await wmctl("delete", *options, "--", profile, timeout=130)
+            result = await wmctl("delete", *options, "--", profile, timeout=130)
             return command_text(result.stdout)
 
     @mcp.tool()
     async def android_shell(profile: str, command: str) -> str:
         """Run an Android shell command in a managed profile, for example input tap 250 400."""
-        async with gate:
-            check_profile(profile)
+        async with profile_gate(profile):
+            async with state_gate:
+                check_profile(profile)
             result = await adb(profile, "shell", "-T", command)
         return command_text(result.stdout or result.stderr)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def android_screenshot(profile: str) -> Image:
         """Capture the selected Android display as a PNG image."""
-        async with gate:
-            check_profile(profile)
+        async with profile_gate(profile):
+            async with state_gate:
+                check_profile(profile)
             result = await adb(profile, "exec-out", "screencap", "-p")
         if not result.stdout.startswith(PNG_SIGNATURE):
             raise ToolError("Android did not return a PNG screenshot.")
@@ -258,8 +333,9 @@ def server_for(config, allowed_profile, testing_agent):
     @mcp.tool()
     async def android_install_apk(profile: str, apk_path: str) -> str:
         """Install or update an APK from an absolute local path in the selected profile."""
-        async with gate:
-            check_profile(profile)
+        async with profile_gate(profile):
+            async with state_gate:
+                check_profile(profile)
             apk = Path(apk_path)
             if not apk.is_absolute() or apk.suffix.lower() != ".apk" or not apk.is_file():
                 raise ToolError("apk_path must be an absolute path to an existing .apk file")
