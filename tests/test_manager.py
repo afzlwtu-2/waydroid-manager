@@ -581,5 +581,79 @@ class McpTests(unittest.TestCase):
             anyio.run(scenario)
 
 
+class AdbKeyTests(unittest.TestCase):
+    def test_windowed_start_auto_trusts_host_adb_key_when_unconfigured(self):
+        cli = runpy.run_path(str(ROOT / "wmctl"))
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = root / "profiles.toml"
+            config.write_text(
+                '[images]\ndirectory = "/var/lib/waydroid/images"\n'
+                '[profiles.win]\ninstance = "wmwin"\naddress = "192.168.233.20/24"\n'
+                'width = 800\nheight = 600\nheadless = false\n'
+            )
+            pub = root / "adbkey.pub"
+            pub.write_text("dummy-pub\n")
+            _, profiles = cli["load_profiles"](config)
+            args = Mock(command="start", headless=None, width=None, height=None,
+                        orientation=None, percent=None)
+            with patch.object(cli["runtime"], "wayland_socket", return_value=Path("/run/user/1000/wayland-0")), \
+                    patch.object(cli["runtime"], "default_adb_key", return_value=pub) as default_key, \
+                    patch.object(cli["runtime"], "start") as start, \
+                    patch.dict(cli, {"check_host": Mock(return_value=[(True, "ok")])}), \
+                    redirect_stdout(io.StringIO()):
+                cli["start_profile"](args, Path("/var/lib/waydroid/images"), profiles["win"])
+            default_key.assert_called_once()
+            self.assertEqual(default_key.call_args.kwargs, {"required": False})
+            self.assertEqual(start.call_args.args[6], pub)
+
+    def test_default_adb_key_is_optional_for_windowed_and_required_for_headless(self):
+        instance = wmruntime.Instance("wma", os.getuid())
+        with TemporaryDirectory() as home, \
+                patch("pathlib.Path.home", return_value=Path(home)), \
+                patch("shutil.which", return_value=None):
+            self.assertIsNone(wmruntime.default_adb_key(instance, required=False))
+            with self.assertRaisesRegex(ValueError, "install adb"):
+                wmruntime.default_adb_key(instance, required=True)
+
+    def test_write_container_config_sets_readable_adb_keys_and_adb_server_passes_home(self):
+        import base64
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pub = root / "adbkey.pub"
+            encoded = base64.b64encode(b"x" * 524).decode("ascii")
+            pub.write_text(f"{encoded} user@host\n")
+            lxc_dir = root / "lxc"
+            state_dir = root / "state"
+            state_dir.mkdir()
+            templates = root / "templates"
+            templates.mkdir()
+            for name in ("config_base", "config_3", "config_4"):
+                (templates / name).write_text("")
+            instance = wmruntime.Instance("wma", os.getuid())
+            network = wmruntime.Network(IPv4Network("192.168.233.0/24"), os.getuid())
+            with patch.object(wmruntime.Instance, "lxc", new_callable=PropertyMock, return_value=lxc_dir), \
+                    patch.object(wmruntime.Instance, "state", new_callable=PropertyMock, return_value=state_dir), \
+                    patch("wmruntime.WAYDROID_CONFIGS", templates), \
+                    patch("wmandroid.render_device", return_value=(None, None)):
+                wmruntime.write_container_config(
+                    instance, root / "rootfs", root / "binder", "cgroup",
+                    800, 600, root / "wayland-0", pub, None, network, IPv4Address("192.168.233.11"),
+                )
+            key_file = lxc_dir / "wma" / "adb_keys"
+            self.assertEqual(key_file.read_text(), f"{encoded}\n")
+            self.assertEqual(key_file.stat().st_mode & 0o777, 0o644)
+            self.assertIn("adb_keys none bind,ro,create=file 0 0", (lxc_dir / "wma" / "config").read_text())
+
+            sock = root / "adb" / "server.sock"
+            with patch.object(wmruntime.Instance, "adb_socket", new_callable=PropertyMock, return_value=sock), \
+                    patch("os.chown"), \
+                    patch("subprocess.Popen") as popen:
+                wmruntime.start_adb_server(instance, "/usr/bin/adb", "/tmp/vendor_key")
+            env = popen.call_args.kwargs["env"]
+            self.assertIn("HOME", env)
+            self.assertEqual(env["ADB_VENDOR_KEYS"], "/tmp/vendor_key")
+
+
 if __name__ == "__main__":
     unittest.main()

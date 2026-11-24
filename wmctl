@@ -469,9 +469,7 @@ def start_profile(args, images, profile):
             raise ValueError(f"preflight failed: {detail}")
     if args.command == "restart":
         runtime.stop(backend)
-    adb_key = profile.adb_key
-    if profile.headless and not adb_key:
-        adb_key = runtime.headless_key(backend)
+    adb_key = profile.adb_key or runtime.default_adb_key(backend, required=profile.headless)
     try:
         runtime.start(backend, images, profile.address, width, height,
                       display, adb_key, wmandroid.MAGISK_INIT, profile.imported_stock,

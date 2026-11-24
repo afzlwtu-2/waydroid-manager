@@ -19,8 +19,9 @@ and stopping profiles uses `sudo` for the LXC container and network setup.
 ./wmctl stop agent-1
 ```
 
-When Android asks to allow USB debugging, approve the key in that profile's
-window and connect again. You can also connect directly with `adb connect
+Startup authorizes the configured `adb_public_key` or defaults to your host
+ADB key in `~/.android/adbkey.pub`, so new profiles trust your desktop without
+an approval prompt. You can connect directly with `adb connect
 192.168.233.11:5555` and target it with `adb -s 192.168.233.11:5555`.
 
 | Profile | Android IP | ADB target | Resolution |
@@ -91,8 +92,8 @@ display size for that boot. Use `--orientation portrait` or
 Headless profiles use a dedicated Gamescope compositor supervised by the same
 system service as Android. Closing the scrcpy viewer leaves that compositor
 and Android running. `attach` can reconnect to the same display on the
-desktop. Headless startup authorizes the configured ADB key, or selects the
-desktop user's key and creates a manager key when needed.
+desktop. Both headless and windowed startups authorize the configured ADB key,
+or select the desktop user's key and create a manager key when needed.
 
 For a windowed profile, `attach` wakes the native Wayland window. Switch a
 running headless profile to a native window with `wmctl restart PROFILE --window`.

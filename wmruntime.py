@@ -400,11 +400,13 @@ def adb_public_key(path):
     raise ValueError(f"{path} is not an ADB public key")
 
 
-def headless_key(instance):
+def default_adb_key(instance, *, required=True):
     conventional = Path.home() / ".android/adbkey.pub"
     if conventional.is_file() and conventional.with_suffix("").is_file():
         return conventional
     if not shutil.which("adb"):
+        if not required:
+            return None
         raise ValueError("install adb or configure adb_public_key before starting headless")
     data_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     directory = data_home / "waydroid-manager" / "adb"
@@ -424,6 +426,9 @@ def headless_key(instance):
     keys = os.environ.get("ADB_VENDOR_KEYS")
     os.environ["ADB_VENDOR_KEYS"] = f"{keys}:{private_key}" if keys else str(private_key)
     return public_key
+
+
+headless_key = default_adb_key
 
 
 def write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key, magisk,
@@ -516,6 +521,7 @@ def write_container_config(instance, rootfs, binderfs, cgroup, width, height, di
     if adb_key:
         key_file = directory / "adb_keys"
         key_file.write_text(adb_public_key(adb_key) + "\n")
+        key_file.chmod(0o644)
         entry(key_file, "adb_keys", "none", "bind,ro,create=file")
     if intel_video:
         gpu_init = directory / "wmctl-gpu.rc"
@@ -678,7 +684,7 @@ def start_adb_server(instance, binary, vendor_keys):
     directory = instance.adb_socket.parent
     directory.mkdir(mode=0o700)
     os.chown(directory, instance.uid, account.pw_gid)
-    environment = {"PATH": os.defpath, "ADB_MDNS_AUTO_CONNECT": "0"}
+    environment = {"HOME": account.pw_dir, "PATH": os.defpath, "ADB_MDNS_AUTO_CONNECT": "0"}
     if vendor_keys:
         environment["ADB_VENDOR_KEYS"] = vendor_keys
     return subprocess.Popen(
