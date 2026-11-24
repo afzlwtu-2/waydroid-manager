@@ -102,9 +102,11 @@ The original package command is available at `/usr/bin/waydroid`.
 ## Root, input and graphics
 
 Each managed profile gets Magisk from the host's Waydroid bootstrap at
-`/var/lib/waydroid/overlay/system/etc/init`. The profile grants `su` to the
-authenticated Android ADB shell. Startup disables Android keyboard and
-voice-input services. Physical keyboard input still works.
+`/var/lib/waydroid/overlay/system/etc/init`. Startup ensures the full Magisk
+app is installed, replacing the boot-installed stub when present. Android
+apps can request `su` through Magisk's per-app approval prompt. The profile
+grants `su` to the authenticated Android ADB shell. Startup disables Android
+keyboard and voice-input services. Physical keyboard input still works.
 
 The manager passes the host GPU render node through to Android and selects
 the matching Vulkan driver in the vendor image. On Intel, Android's UI uses

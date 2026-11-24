@@ -9,8 +9,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import wmandroid
 import wmlease
 import wmworkarea
 
@@ -111,6 +112,27 @@ class ProfileTests(unittest.TestCase):
                     result = run(ROOT / "wmctl", "--config", path, "plan")
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(explanation, result.stderr)
+
+
+class RootTests(unittest.TestCase):
+    activity = "io.github.huskydg.magisk/com.topjohnwu.magisk.ui.MainActivity"
+
+    def test_replace_magisk_stub_with_the_full_app(self):
+        stub = "io.github.huskydg.magisk/x.COMPONENT_PLACEHOLDER_2"
+        guest = Mock(side_effect=("", "0", "0fe46c5a-delta", stub, "Success", self.activity))
+
+        wmandroid.configure_root(guest)
+
+        guest.assert_any_call("pm", "install", "-r", "--user", "0",
+                              "/system/etc/init/magisk/magisk.apk", timeout=30)
+        self.assertEqual(guest.call_args_list[3], guest.call_args_list[-1])
+
+    def test_keep_the_installed_full_magisk_app(self):
+        guest = Mock(side_effect=("", "0", "0fe46c5a-delta", self.activity))
+
+        wmandroid.configure_root(guest)
+
+        self.assertEqual(guest.call_count, 4)
 
 
 class AudioTests(unittest.TestCase):

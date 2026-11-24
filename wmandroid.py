@@ -131,12 +131,15 @@ def configure_root(guest):
     else:
         raise RuntimeError(f"Magisk did not authorize the Android shell: {detail}")
 
-    package = guest("cmd", "package", "list", "packages", "io.github.huskydg.magisk")
-    if not package:
-        apk = "/data/local/tmp/wmctl-magisk.apk"
-        guest("cp", "/system/etc/init/magisk/magisk.apk", apk)
-        try:
-            guest("chmod", "644", apk)
-            guest("pm", "install", "-r", apk, timeout=30)
-        finally:
-            guest("rm", apk)
+    manager = "io.github.huskydg.magisk"
+    resolve = ("cmd", "package", "resolve-activity", "--brief", "--user", "0",
+               "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", manager)
+    # The daemon can install a stub under the same package name before boot completes.
+    activity = f"{manager}/com.topjohnwu.magisk.ui.MainActivity"
+    if activity in guest(*resolve).splitlines():
+        return
+
+    apk = "/system/etc/init/magisk/magisk.apk"
+    guest("pm", "install", "-r", "--user", "0", apk, timeout=30)
+    if activity not in guest(*resolve).splitlines():
+        raise RuntimeError("The full Magisk app did not become available to Android user 0")
