@@ -151,8 +151,10 @@ def server_for(config, allowed_profile, testing_agent):
                     if fd is None:
                         continue
                     try:
-                        current, = await get_status(name)
-                        if current["state"] != "inactive":
+                        current = next((row for row in await get_status()
+                                        if row["profile"] == name and row["instance"] == candidate["instance"]),
+                                       None)
+                        if current is None or not current["testing"] or current["state"] != "inactive":
                             continue
                         await wmctl("start", name, *options, timeout=255)
                         reservation = name, fd
@@ -181,16 +183,28 @@ def server_for(config, allowed_profile, testing_agent):
             result = await wmctl(action, profile, *options, timeout=305)
         return command_text(result.stdout) or f"{profile} stopped."
 
-    if allowed_profile is None and not testing_agent:
+    if allowed_profile is None:
         @mcp.tool()
         async def waydroid_add_profile(profile: str, width: int = 1280, height: int = 720,
-                                       headless: bool = True, address: str | None = None) -> str:
-            """Register a new managed profile and allocate a private address."""
+                                       headless: bool = True, address: str | None = None,
+                                       testing: bool = False) -> str:
+            """Create a named profile with its own data and address. Testing clients can claim it by name."""
             options = ["--width", str(width), "--height", str(height)]
             options.append("--headless" if headless else "--window")
             if address:
                 options.extend(("--address", address))
-            result = await wmctl("add", profile, *options)
+            if testing_agent or testing:
+                options.append("--testing")
+            async with gate:
+                result = await wmctl("add", *options, "--", profile)
+            return command_text(result.stdout)
+
+        @mcp.tool()
+        async def waydroid_rename_profile(profile: str, new_name: str) -> str:
+            """Rename an unreserved profile and preserve its Android data and endpoint."""
+            options = ("--testing-only",) if testing_agent else ()
+            async with gate:
+                result = await wmctl("rename", *options, "--", profile, new_name)
             return command_text(result.stdout)
 
     @mcp.tool()

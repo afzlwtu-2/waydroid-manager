@@ -16,7 +16,7 @@ width = 1920
 height = 1080
 testing = true
 
-[profiles.personal]
+[profiles.rok]
 instance = "wmhome"
 address = "192.168.233.10/24"
 width = 1280

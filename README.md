@@ -27,7 +27,7 @@ window and connect again. You can also connect directly with `adb connect
 | --- | --- | --- | --- |
 | `agent-1` | `192.168.231.10` | `192.168.231.10:5555` | 480 × desktop work area |
 | `agent-2` | `192.168.232.10` | `192.168.232.10:5555` | 1920 × 1080 |
-| `personal` | `192.168.233.10` | `192.168.233.10:5555` | 1280 × 720 |
+| `rok` | `192.168.233.10` | `192.168.233.10:5555` | 1280 × 720 |
 
 Profiles start headless by default. For `agent-1`, `height = 0` uses the
 desktop work-area height at boot. It excludes desktop panels and COSMIC's
@@ -66,14 +66,17 @@ desktop user's key and creates a manager key when needed.
 For a windowed profile, `attach` wakes the native Wayland window. Switch a
 running headless profile to a native window with `wmctl restart PROFILE --window`.
 
-## Personal Waydroid
+## ROK profile
 
-`wmctl start personal` opens the imported personal profile in a native
-Wayland window. On another installation, `wmctl import-stock personal`
-registers and clones its stopped
-Waydroid profile using filesystem reflinks. It carries forward Android data,
-stock overlays and custom properties while keeping the original storage
-available for rollback.
+`wmctl start rok` opens the imported ROK profile in a native Wayland window.
+On another installation, `wmctl import-stock rok` registers and clones the
+stopped stock profile using filesystem reflinks. It carries forward Android
+data, stock overlays and custom properties while keeping the original
+storage available for rollback.
+
+Use `wmctl create NAME` or `wmctl add NAME` to register a new profile.
+Use `wmctl rename OLD NEW` to change its name and keep the data, instance ID,
+and ADB address. Add `--testing` at creation to let agents claim the profile.
 
 `wmctl install-agent-guard` adds user-level `wmctl` and `waydroid` commands
 in `~/.local/bin`. The `waydroid` command directs agents to the manager.
@@ -130,6 +133,10 @@ Use `waydroid_profiles` to see each profile's availability and reservation owner
 Pass `width`, `height` or `orientation` to `waydroid_claim` or to a lifecycle
 start or restart. For example, `{"width": 1080, "height": 1920}` claims a
 free profile as a portrait tablet.
+
+Use `waydroid_add_profile` to create a named test profile and pass its name
+to `waydroid_claim` when that profile is needed. `waydroid_rename_profile`
+renames a profile after its reservation has been released.
 
 Example client configuration for an agent assigned to one instance.
 

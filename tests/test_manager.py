@@ -53,7 +53,7 @@ class ProfileTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "profile creation is a desktop-user command")
     def test_add_headless_profile_skips_occupied_routes_and_keeps_original_config(self):
-        fixture = (ROOT / "profiles.toml").read_text().split("[profiles.personal]", 1)[0].rstrip()
+        fixture = (ROOT / "profiles.toml").read_text().split("[profiles.rok]", 1)[0].rstrip()
         with TemporaryDirectory() as temporary:
             directory = Path(temporary)
             config = directory / "profiles.toml"
@@ -62,16 +62,35 @@ class ProfileTests(unittest.TestCase):
             ip.write_text("#!/bin/sh\nprintf '%s\\n' '[{\"dst\": \"192.168.233.0/24\"}]'\n")
             ip.chmod(0o755)
             env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}")
-            addition = run(ROOT / "wmctl", "--config", config, "add", "batch", "--headless", env=env)
+            addition = run(ROOT / "wmctl", "--config", config, "create", "batch", "--testing", env=env)
             self.assertEqual(addition.returncode, 0, addition.stderr)
             self.assertTrue(config.read_text().startswith(fixture))
             plan = run(ROOT / "wmctl", "--config", config, "plan", "batch")
             added, = json.loads(plan.stdout)
             self.assertEqual(added["adb_target"], "192.168.234.10:5555")
             self.assertTrue(added["headless"])
+            self.assertTrue(added["testing"])
 
-    def test_rejects_duplicate_and_stock_networks_and_personal_name(self):
-        config = (ROOT / "profiles.toml").read_text().split("[profiles.personal]", 1)[0]
+    @unittest.skipIf(os.getuid() == 0, "profile rename is a desktop-user command")
+    def test_rename_preserves_identity_and_rejects_duplicate_names(self):
+        old = '[ "profiles" . "rok" ] # preserve this comment'
+        original = (ROOT / "profiles.toml").read_text().replace("[profiles.rok]", old)
+        with TemporaryDirectory() as temporary:
+            config = Path(temporary) / "profiles.toml"
+            config.write_text(original)
+            duplicate = run(ROOT / "wmctl", "--config", config, "rename", "rok", "agent-2")
+            self.assertEqual(duplicate.returncode, 2)
+            self.assertEqual(config.read_text(), original)
+            renamed = run(ROOT / "wmctl", "--config", config, "rename", "rok", "kingdom")
+            self.assertEqual(renamed.returncode, 0, renamed.stderr)
+            self.assertEqual(config.read_text(), original.replace(old, '[ "profiles" . kingdom ] # preserve this comment'))
+            plan = run(ROOT / "wmctl", "--config", config, "plan", "kingdom")
+            profile, = json.loads(plan.stdout)
+            self.assertEqual(profile["instance"], "wmhome")
+            self.assertEqual(profile["adb_target"], "192.168.233.10:5555")
+
+    def test_rejects_duplicate_and_stock_networks_and_reserved_name(self):
+        config = (ROOT / "profiles.toml").read_text().split("[profiles.rok]", 1)[0]
         invalid = [
             ("192.168.232.10", "192.168.231.20", "overlaps"),
             ("192.168.232.10", "192.168.240.20", "overlaps"),

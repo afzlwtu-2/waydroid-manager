@@ -2,6 +2,7 @@
 """Launch and manage isolated Waydroid profiles."""
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import fcntl
 import hashlib
@@ -22,6 +23,7 @@ import wmworkarea
 ROOT = Path(__file__).resolve().parent
 PRIVATE_NETWORKS = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 STOCK_NETWORK = IPv4Network("192.168.240.0/24")
+PROFILE_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 ADB_DEVICE_COMMANDS = frozenset(("shell", "exec-in", "exec-out", "push", "pull",
                                  "install", "install-multiple", "install-multi-package",
                                  "uninstall", "logcat", "bugreport", "get-state", "get-serialno",
@@ -97,8 +99,7 @@ def load_profiles(path):
             raise ValueError(f"{name}: imported_stock, headless and testing must be booleans")
         if imported and testing:
             raise ValueError(f"{name}: imported stock profiles cannot join the testing pool")
-        if (name == "default" or (name == "personal" and not imported)
-                or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name)):
+        if name == "default" or not PROFILE_NAME.fullmatch(name):
             raise ValueError(f"invalid or reserved profile name: {name}")
         instance = entry["instance"]
         if instance == "default" or not re.fullmatch(r"[a-z][a-z0-9]{0,5}", instance):
@@ -125,16 +126,39 @@ def load_profiles(path):
     return images, profiles
 
 
-def new_profile(config, args, import_stock=False):
+@contextmanager
+def locked_config(config):
     config = config.resolve()
     guard = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(guard, fcntl.LOCK_EX)
+        yield config, guard
+    finally:
+        os.close(guard)
+
+
+@contextmanager
+def staged_config(config, text):
+    with tempfile.NamedTemporaryFile(mode="w", prefix=".wmctl-", dir=config.parent,
+                                     delete=False, encoding="utf-8") as handle:
+        draft = Path(handle.name)
+        try:
+            os.fchmod(handle.fileno(), config.stat().st_mode & 0o777)
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+            yield draft
+        finally:
+            draft.unlink(missing_ok=True)
+
+
+def new_profile(config, args, import_stock=False):
+    with locked_config(config) as (config, guard):
         text = config.read_text()
         images, profiles = load_profiles(config)
         if args.profile in profiles:
             raise ValueError(f"profile already exists: {args.profile}")
-        if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", args.profile):
+        if not PROFILE_NAME.fullmatch(args.profile):
             raise ValueError(f"invalid profile name: {args.profile}")
         instance = args.instance or "wm" + hashlib.sha256(args.profile.encode()).hexdigest()[:4]
         address = args.address
@@ -149,33 +173,59 @@ def new_profile(config, args, import_stock=False):
                 raise ValueError("no available automatic subnet; specify --address")
         values = {"instance": instance, "address": address, "width": args.width,
                   "height": args.height, "headless": args.headless,
-                  "imported_stock": import_stock}
+                  "imported_stock": import_stock, "testing": getattr(args, "testing", False)}
         if args.adb_public_key is not None:
             values["adb_public_key"] = args.adb_public_key
         entry = f"\n[profiles.{args.profile}]\n" + "".join(
             f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in values.items())
-        with tempfile.NamedTemporaryFile(mode="w", prefix=".wmctl-", dir=config.parent,
-                                         delete=False, encoding="utf-8") as handle:
-            name = Path(handle.name)
-            try:
-                os.fchmod(handle.fileno(), config.stat().st_mode & 0o777)
-                handle.write(text.rstrip() + "\n" + entry)
-                handle.flush()
-                os.fsync(handle.fileno())
-                _, updated = load_profiles(name)
-                profile = updated[args.profile]
-                occupied = runtime.overlapping_routes(profile.address.network)
-                if occupied:
-                    raise ValueError(f"{profile.address.network} overlaps host routes: {', '.join(occupied)}")
-                if import_stock:
-                    runtime.import_stock(profile.backend, images)
-                os.replace(name, config)
+        with staged_config(config, text.rstrip() + "\n" + entry) as draft:
+            _, updated = load_profiles(draft)
+            profile = updated[args.profile]
+            occupied = runtime.overlapping_routes(profile.address.network)
+            if occupied:
+                raise ValueError(f"{profile.address.network} overlaps host routes: {', '.join(occupied)}")
+            if import_stock:
+                runtime.import_stock(profile.backend, images)
+            os.replace(draft, config)
+            os.fsync(guard)
+            return profile
+
+
+def rename_profile(config, old, new, testing_only):
+    if new == "default" or not PROFILE_NAME.fullmatch(new):
+        raise ValueError(f"invalid or reserved profile name: {new}")
+    with locked_config(config) as (config, guard):
+        _, profiles = load_profiles(config)
+        if old not in profiles:
+            raise ValueError(f"unknown profile {old!r}")
+        profile = profiles[old]
+        if testing_only and not profile.testing:
+            raise ValueError(f"{old}: only testing profiles can be renamed from this server")
+        if old == new:
+            return
+        if new in profiles:
+            raise ValueError(f"profile already exists: {new}")
+        lease = wmlease.reserve(profile.instance, "rename") if profile.testing else None
+        if profile.testing and lease is None:
+            raise ValueError(f"{old} is reserved; release it before renaming")
+        try:
+            text = config.read_text()
+            expected = tomllib.loads(text)
+            expected["profiles"] = {new if name == old else name: values
+                                    for name, values in expected["profiles"].items()}
+            # Preserve comments, values and profile order when changing table keys.
+            key = re.escape(old)
+            table = (r"(^[ \t]*\[{1,2}[ \t]*(?:profiles|\"profiles\"|'profiles')[ \t]*\.[ \t]*)"
+                     rf"(?:{key}|\"{key}\"|'{key}')(?=[ \t]*[.\]])")
+            renamed, changed = re.subn(table, lambda match: match[1] + new, text, flags=re.MULTILINE)
+            if not changed or tomllib.loads(renamed) != expected:
+                raise ValueError(f"rename requires a separate [profiles.{old}] TOML table")
+            with staged_config(config, renamed) as draft:
+                os.replace(draft, config)
                 os.fsync(guard)
-                return profile
-            finally:
-                name.unlink(missing_ok=True)
-    finally:
-        os.close(guard)
+        finally:
+            if lease is not None:
+                os.close(lease)
 
 
 def check_host(images, profiles):
@@ -305,7 +355,7 @@ def main():
         ("add", "register a new independent profile"),
         ("import-stock", "clone the stopped stock Waydroid data into a new profile"),
     ):
-        create = commands.add_parser(command, help=help_text)
+        create = commands.add_parser(command, aliases=("create",) if command == "add" else (), help=help_text)
         create.add_argument("profile")
         create.add_argument("--instance")
         create.add_argument("--address")
@@ -316,6 +366,12 @@ def main():
         mode.add_argument("--window", dest="headless", action="store_false")
         create.set_defaults(headless=True)
         create.add_argument("--adb-public-key")
+        if command == "add":
+            create.add_argument("--testing", action="store_true", help="include the new profile in the testing pool")
+    rename = commands.add_parser("rename", help="change a profile name and keep its Android data")
+    rename.add_argument("profile")
+    rename.add_argument("new_name")
+    rename.add_argument("--testing-only", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("attach", help="show the native window or open a headless viewer").add_argument("profile")
     guard = commands.add_parser("install-agent-guard",
                                 help="install commands that direct agents to wmctl")
@@ -338,12 +394,18 @@ def main():
                 raise ValueError("run wmctl as your desktop user")
             install_agent_guard(args.system)
             return 0
-        if args.command in ("add", "import-stock"):
+        if args.command in ("add", "create", "import-stock"):
             if os.getuid() == 0:
                 raise ValueError("run wmctl as your desktop user")
             profile = new_profile(args.config, args, import_stock=args.command == "import-stock")
             height = profile.display_height or "work-area height"
             print(f"{profile.name} added at {profile.adb_target} ({profile.width}x{height})")
+            return 0
+        if args.command == "rename":
+            if os.getuid() == 0:
+                raise ValueError("run wmctl as your desktop user")
+            rename_profile(args.config, args.profile, args.new_name, args.testing_only)
+            print(f"{args.profile} renamed to {args.new_name}.")
             return 0
         images, profiles = load_profiles(args.config)
         name = getattr(args, "profile", None)
