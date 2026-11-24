@@ -125,6 +125,23 @@ def media_volume(guest, percent=None):
     return (level * 100 + maximum // 2) // maximum, level, maximum
 
 
+def disable_play_protect(guest):
+    # These are the Android/Play Protect app-verification controls, including
+    # installs through ADB. Read them back before exposing the ready profile.
+    keys = ("package_verifier_enable", "verifier_verify_adb_installs", "upload_apk_enable")
+    deadline = time.monotonic() + 12
+    while True:
+        for key in keys:
+            guest("settings", "put", "global", key, "0")
+        values = {key: guest("settings", "get", "global", key) for key in keys}
+        if all(value == "0" for value in values.values()):
+            return
+        # Google services can initialize defaults just after Android boots.
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Android did not disable app verification: {values!r}.")
+        time.sleep(0.5)
+
+
 def disable_keyboards(guest):
     # Disabling the IME service keeps Android from selecting a fallback IME,
     # including a voice-only service, when the active keyboard is removed.

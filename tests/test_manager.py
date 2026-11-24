@@ -195,6 +195,22 @@ class RootTests(unittest.TestCase):
         self.assertEqual(guest.call_count, 4)
 
 
+class PlayProtectTests(unittest.TestCase):
+    def test_retry_when_google_initialization_overwrites_settings(self):
+        values = iter(("1", "0", "0", "0", "0", "0"))
+        guest = Mock(side_effect=lambda *args: next(values) if args[1] == "get" else "")
+        with patch("wmandroid.time.sleep") as sleep:
+            wmandroid.disable_play_protect(guest)
+        self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(guest.call_count, 12)
+
+    def test_rejects_settings_that_did_not_stick(self):
+        guest = Mock(side_effect=lambda *args: "1" if args[1] == "get" else "")
+        with patch("wmandroid.time.monotonic", side_effect=(0, 13)):
+            with self.assertRaisesRegex(RuntimeError, "did not disable app verification"):
+                wmandroid.disable_play_protect(guest)
+
+
 class StatusTests(unittest.TestCase):
     def test_display_prefers_rotated_override_on_default_display(self):
         guest = Mock(return_value='''

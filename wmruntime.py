@@ -663,6 +663,7 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
         children.append(lxc)
         wait_for_boot(instance, children, address, width, height)
         android = partial(guest, instance)
+        wmandroid.disable_play_protect(android)
         if media_percent is not None:
             wmandroid.media_volume(android, media_percent)
         wmandroid.disable_keyboards(android)

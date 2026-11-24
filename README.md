@@ -48,6 +48,14 @@ A running profile restarts in its current display mode unless you specify
 `--headless` or `--window`.
 Use `./wmctl logs agent-1` to see its boot logs or diagnose a failed launch.
 
+## App scanning
+
+Managed profiles disable Google Play Protect app scanning, unknown-app uploads,
+and ADB install verification during startup, including existing and imported
+profiles. Startup verifies the settings before reporting the instance ready.
+This controls app scanning; Android package validity, signature, compatibility,
+and permission checks still apply.
+
 ## Android audio
 
 ```sh
