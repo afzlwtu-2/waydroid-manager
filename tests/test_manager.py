@@ -15,23 +15,24 @@ def run(*args, env=None):
 
 class ProfileTests(unittest.TestCase):
     def test_plan_shares_images_and_keeps_writable_paths_and_targets_separate(self):
-        env = dict(os.environ, XDG_DATA_HOME="/tmp/waydroid test")
-        result = run(ROOT / "wmctl", "plan", env=env)
+        result = run(ROOT / "wmctl", "plan")
         self.assertEqual(result.returncode, 0, result.stderr)
         first, second = json.loads(result.stdout)
         self.assertEqual(first["base_images"], second["base_images"])
-        for key in ("system_work_dir", "android_data_dir", "bridge", "adb_target",
+        for key in ("system_work_dir", "android_data_dir", "writable_overlay_dir", "bridge", "adb_target",
                     "android_display"):
             self.assertNotEqual(first[key], second[key])
         self.assertEqual(first["android_data_dir"],
-                         "/tmp/waydroid test/waydroid-manager/agent-a/waydroid/data")
+                         f"/var/lib/waydroid-manager/{os.getuid()}/wma/data")
         self.assertEqual(first["adb_target"], "192.168.231.10:5555")
+        self.assertEqual(first["gateway"], "192.168.231.2")
 
     def test_rejects_duplicate_and_stock_networks_and_personal_name(self):
         config = (ROOT / "profiles.toml").read_text()
         invalid = [
             ("192.168.232.10", "192.168.231.20", "overlaps"),
             ("192.168.232.10", "192.168.240.20", "overlaps"),
+            ("192.168.232.10", "192.168.232.3", "between .4 and .254"),
             ('"wmb"', '"wma"', "duplicate"),
             ("profiles.agent-b", "profiles.personal", "reserved"),
             ("height = 1080", "height = true", "must be integers"),

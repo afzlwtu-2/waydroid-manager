@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan isolated Waydroid profiles and check host prerequisites."""
+"""Launch and manage isolated Waydroid profiles."""
 
 import argparse
 from dataclasses import dataclass
@@ -8,13 +8,18 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tomllib
+import wmruntime as runtime
 
 ROOT = Path(__file__).resolve().parent
 PRIVATE_NETWORKS = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 STOCK_NETWORK = IPv4Network("192.168.240.0/24")
-IMAGE_FILES = ("system.img", "vendor.img")
+ADB_DEVICE_COMMANDS = frozenset(("shell", "exec-in", "exec-out", "push", "pull",
+                                 "install", "install-multiple", "install-multi-package",
+                                 "uninstall", "logcat", "bugreport", "get-state", "get-serialno",
+                                 "get-devpath", "jdwp", "track-jdwp", "wait-for-device"))
 
 
 @dataclass(frozen=True)
@@ -24,21 +29,30 @@ class Profile:
     address: IPv4Interface
     width: int
     height: int
+    adb_key: Path | None = None
+
+    @property
+    def backend(self):
+        return runtime.Instance(self.instance, os.getuid())
+
+    @property
+    def adb_target(self):
+        return f"{self.address.ip}:5555"
 
     def plan(self, images):
-        data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-        profile_home = data_home / "waydroid-manager" / self.name
+        backend = self.backend
         return {
             "profile": self.name,
             "instance": self.instance,
-            "base_images": [str(images / filename) for filename in IMAGE_FILES],
-            "system_work_dir": f"/var/lib/waydroid.{self.instance}",
-            "xdg_data_home": str(profile_home),
-            "android_data_dir": str(profile_home / "waydroid" / "data"),
-            "bridge": f"waydroid-{self.instance}",
+            "base_images": [str(images / filename) for filename in runtime.IMAGE_FILES],
+            "system_work_dir": str(backend.runtime),
+            "android_data_dir": str(backend.state / "data"),
+            "writable_overlay_dir": str(backend.state / "overlay"),
+            "bridge": backend.bridge,
             "address": str(self.address),
-            "gateway": str(self.address.network.network_address + 1),
-            "adb_target": f"{self.address.ip}:5555",
+            "host_address": str(self.address.network.network_address + 1),
+            "gateway": str(self.address.network.network_address + 2),
+            "adb_target": self.adb_target,
             "android_display": {
                 "persist.waydroid.width": self.width,
                 "persist.waydroid.height": self.height,
@@ -69,58 +83,63 @@ def load_profiles(path):
         address = ip_interface(entry["address"])
         if (not isinstance(address, IPv4Interface) or address.network.prefixlen != 24
                 or not any(address.network.subnet_of(network) for network in PRIVATE_NETWORKS)
-                or not 2 <= int(address.ip) - int(address.network.network_address) <= 254):
-            raise ValueError(f"{name}: use a private IPv4 /24 address outside .0, .1, and .255")
+                or not 4 <= int(address.ip) - int(address.network.network_address) <= 254):
+            raise ValueError(f"{name}: use a private IPv4 /24 address between .4 and .254")
         if any(address.network.overlaps(network) for network in networks):
             raise ValueError(f"{name}: {address.network} overlaps a configured or stock Waydroid subnet")
         width, height = entry["width"], entry["height"]
         if any(type(dimension) is not int or not 1 <= dimension <= 9999
                for dimension in (width, height)):
             raise ValueError(f"{name}: width and height must be integers from 1 to 9999")
-        profiles[name] = Profile(name, instance, address, width, height)
+        key = Path(entry["adb_public_key"]).expanduser() if "adb_public_key" in entry else None
+        if key is not None and not key.is_absolute():
+            key = path.resolve().parent / key
+        profiles[name] = Profile(name, instance, address, width, height, key)
         instances.add(instance)
         networks.append(address.network)
     return images, profiles
 
 
-def check_host(images, profiles, backend):
+def check_host(images, profiles):
     checks = []
-    for name in IMAGE_FILES:
+    for name in runtime.IMAGE_FILES:
         image = images / name
         readable = image.is_file() and image.stat().st_size > 0 and os.access(image, os.R_OK)
         checks.append((readable, f"base image {image}"))
 
-    binder = Path("/dev/binderfs/binder-control")
-    checks.append((binder.is_char_device(), f"Binder control device {binder}"))
-
-    display = os.environ.get("WAYLAND_DISPLAY")
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    wayland = Path(display) if display else None
-    if wayland and not wayland.is_absolute():
-        wayland = Path(runtime) / wayland if runtime else None
-    checks.append((bool(wayland and wayland.is_socket()),
-                   f"Wayland display socket {wayland or '(unavailable)'}"))
-
-    try:
-        help_output = subprocess.run([backend, "--help"], capture_output=True, text=True, timeout=5)
-        named = (help_output.returncode == 0
-                 and bool(re.search(r"(?<![\w-])--instance(?=[=\s,\]])", help_output.stdout)))
-    except (OSError, subprocess.TimeoutExpired):
-        named = False
-    checks.append((named, f"{backend} advertises --instance"))
+    filesystems = Path("/proc/filesystems").read_text().split()
+    binder = "binder" in filesystems
+    if not binder and shutil.which("modinfo"):
+        binder = subprocess.run(["modinfo", "binder_linux"], capture_output=True, timeout=5).returncode == 0
+    checks.append((binder, "kernel Binder filesystem"))
+    checks.append((Path("/sys/fs/cgroup/cgroup.controllers").is_file(), "cgroup v2"))
+    checks.append((Path("/dev/net/tun").is_char_device(), "TAP device /dev/net/tun"))
+    checks.extend((shutil.which(command) is not None, command)
+                  for command in ("sudo", *runtime.DEPENDENCIES))
+    for filename in ("config_base", "config_3", "config_4", "waydroid.seccomp"):
+        path = runtime.WAYDROID_CONFIGS / filename
+        checks.append((path.is_file(), f"Waydroid template {path}"))
 
     try:
-        result = subprocess.run(["ip", "-j", "-4", "route", "show", "table", "main"],
-                                capture_output=True, text=True, check=True, timeout=5)
-        routes = {IPv4Network(route["dst"], strict=False) for route in json.loads(result.stdout)
-                  if route.get("dst") not in (None, "default", "0.0.0.0/0")}
-    except (OSError, ValueError, subprocess.SubprocessError):
-        checks.append((False, "could not read host IPv4 routes"))
+        display = runtime.wayland_socket()
+    except ValueError as error:
+        checks.append((False, str(error)))
     else:
-        for profile in profiles.values():
-            occupied = sorted(route for route in routes if profile.address.network.overlaps(route))
-            detail = f" overlaps {', '.join(map(str, occupied))}" if occupied else " is available"
-            checks.append((not occupied, f"{profile.name} subnet {profile.address.network}{detail}"))
+        checks.append((True, f"Wayland display socket {display}"))
+
+    for profile in profiles:
+        backend = profile.backend
+        owned = backend.bridge if runtime.bridge_alias(backend) == backend.tag else None
+        occupied = runtime.overlapping_routes(profile.address.network, owned)
+        detail = f" overlaps {', '.join(occupied)}" if occupied else " is available"
+        checks.append((not occupied, f"{profile.name} subnet {profile.address.network}{detail}"))
+        if profile.adb_key:
+            try:
+                runtime.adb_public_key(profile.adb_key)
+            except (OSError, ValueError) as error:
+                checks.append((False, str(error)))
+            else:
+                checks.append((True, f"{profile.name} ADB public key {profile.adb_key}"))
     return checks
 
 
@@ -130,21 +149,85 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     plan = commands.add_parser("plan", help="show requested runtime settings without applying them")
     plan.add_argument("profile", nargs="?")
-    doctor = commands.add_parser("doctor", help="check host prerequisites without starting Waydroid")
-    doctor.add_argument("--backend", default="/usr/bin/waydroid")
+    commands.add_parser("doctor", help="check host prerequisites without starting Waydroid")
+    status = commands.add_parser("status", help="show runtime state and ADB addresses")
+    status.add_argument("profile", nargs="?")
+    status.add_argument("--json", action="store_true", help="emit machine-readable profile state")
+    for command, help_text in (
+        ("start", "boot a profile and open its Android window"),
+        ("stop", "stop a profile and keep its Android data"),
+        ("restart", "restart a profile using its saved Android data"),
+        ("logs", "show the journal for a profile"),
+    ):
+        commands.add_parser(command, help=help_text).add_argument("profile")
+    adb = commands.add_parser("adb", help="connect or run an ADB command against a profile")
+    adb.add_argument("profile")
+    adb.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
         images, profiles = load_profiles(args.config)
+        name = getattr(args, "profile", None)
+        if name is not None and name not in profiles:
+            raise ValueError(f"unknown profile {name!r}")
+        selected = [profiles[name]] if name else profiles.values()
         if args.command == "plan":
-            selected = [profiles[args.profile]] if args.profile else profiles.values()
             print(json.dumps([profile.plan(images) for profile in selected], indent=2))
             return 0
-
-        checks = check_host(images, profiles, args.backend)
-        for passed, detail in checks:
-            print(f"[{'ok' if passed else 'blocked'}] {detail}")
-        return 0 if all(passed for passed, _ in checks) else 1
-    except (OSError, TypeError, ValueError, KeyError) as error:
+        if args.command == "doctor":
+            checks = check_host(images, selected)
+            for passed, detail in checks:
+                print(f"[{'ok' if passed else 'blocked'}] {detail}")
+            return 0 if all(passed for passed, _ in checks) else 1
+        if os.getuid() == 0:
+            raise ValueError("run wmctl as your desktop user")
+        if args.command == "status":
+            states = []
+            for profile in selected:
+                active, substate, target = runtime.systemd_status(profile.backend)
+                target = target or profile.adb_target
+                if args.json:
+                    states.append({"profile": profile.name, "state": active, "substate": substate,
+                                   "adb_target": target, "configured_width": profile.width,
+                                   "configured_height": profile.height})
+                else:
+                    print(f"{profile.name}\t{active} ({substate})\t{target}")
+            if args.json:
+                print(json.dumps(states))
+            return 0
+        profile = profiles[name]
+        backend = profile.backend
+        if args.command in ("start", "restart"):
+            display = runtime.wayland_socket()
+            for passed, detail in check_host(images, selected):
+                if not passed:
+                    raise ValueError(f"preflight failed: {detail}")
+            if args.command == "restart":
+                runtime.stop(backend)
+            try:
+                runtime.start(backend, images, profile.address, profile.width, profile.height,
+                              display, profile.adb_key)
+            except subprocess.SubprocessError as error:
+                raise RuntimeError(f"{profile.name} failed to start. Run wmctl logs {profile.name}") from error
+            print(f"{profile.name} is ready at {profile.adb_target} ({profile.width}x{profile.height})")
+        elif args.command == "stop":
+            runtime.stop(backend)
+        elif args.command == "logs":
+            return subprocess.call([*runtime.sudo_command(), "journalctl", "--no-pager", "-n", "200",
+                                    "-u", backend.unit])
+        elif args.command == "adb":
+            active, _, target = runtime.systemd_status(backend)
+            if active != "active" or not target:
+                raise ValueError(f"{profile.name} is stopped or still starting")
+            env = os.environ.copy()
+            if "ADB_SERVER_SOCKET" not in env and backend.adb_socket.is_socket():
+                env["ADB_SERVER_SOCKET"] = f"localfilesystem:{backend.adb_socket}"
+            if not args.arguments:
+                os.execvpe("adb", ["adb", "connect", target], env)
+            if args.arguments[0] not in ADB_DEVICE_COMMANDS:
+                raise ValueError("expected a device command such as shell, install, push or logcat")
+            os.execvpe("adb", ["adb", "-s", target, *args.arguments], env)
+        return 0
+    except (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(2, f"wmctl: {error}\n")
 
 

@@ -1,0 +1,540 @@
+"""Run a Waydroid Android image in a profile-owned LXC container."""
+
+from dataclasses import dataclass
+import base64
+import binascii
+import fcntl
+import hashlib
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network
+import json
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+WAYDROID_CONFIGS = Path("/usr/lib/waydroid/data/configs")
+IMAGE_FILES = ("system.img", "vendor.img")
+DEPENDENCIES = ("systemd-run", "systemctl", "lxc-start", "lxc-stop", "lxc-attach",
+                "ip", "nft", "mount", "dnsmasq", "slirp4netns")
+BINDER_DEVICES = ("binder", "hwbinder", "vndbinder")
+BOOT_TIMEOUT = 130
+
+
+@dataclass(frozen=True)
+class Instance:
+    name: str
+    uid: int
+
+    @property
+    def unit_base(self):
+        return f"wmctl-{self.uid}-{self.name}"
+
+    @property
+    def unit(self):
+        return self.unit_base + ".service"
+
+    @property
+    def bridge(self):
+        return f"waydroid-{self.name}"
+
+    @property
+    def tag(self):
+        return f"Waydroid Manager {self.unit_base}"
+
+    @property
+    def firewall(self):
+        return f"wmctl_{self.name}"
+
+    @property
+    def runtime(self):
+        return Path("/run") / self.unit_base
+
+    @property
+    def state(self):
+        return Path("/var/lib/waydroid-manager") / str(self.uid) / self.name
+
+    @property
+    def lxc(self):
+        return self.runtime / "lxc"
+
+    @property
+    def adb_socket(self):
+        return self.runtime / "adb" / "server.sock"
+
+    @property
+    def mac(self):
+        digest = hashlib.sha256(self.unit_base.encode()).hexdigest()[:10]
+        return "02:" + ":".join(digest[pos:pos + 2] for pos in range(0, len(digest), 2))
+
+    def lxc_command(self, action, *options):
+        return [f"lxc-{action}", "-P", self.lxc, "-n", self.name, *options]
+
+
+def run(*args, timeout=12, **kwargs):
+    return subprocess.run(args, timeout=timeout, check=True, text=True, **kwargs)
+
+
+def sudo_command():
+    return ["sudo", "--"] if sys.stdin.isatty() else ["sudo", "-n", "--"]
+
+
+def output(*args, timeout=12):
+    return run(*args, timeout=timeout, capture_output=True).stdout.strip()
+
+
+def overlapping_routes(network, owned_bridge=None):
+    routes = json.loads(output("ip", "-j", "-4", "route", "show", "table", "all"))
+    return sorted({route["dst"] for route in routes
+                   if route.get("dst") not in (None, "default", "0.0.0.0/0")
+                   and (owned_bridge is None or route.get("dev") != owned_bridge)
+                   and network.overlaps(IPv4Network(route["dst"], strict=False))})
+
+
+def wayland_socket():
+    display = os.environ.get("WAYLAND_DISPLAY")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not display or (not Path(display).is_absolute() and not runtime):
+        raise ValueError("run wmctl start from your Wayland desktop session")
+    path = Path(display) if Path(display).is_absolute() else Path(runtime) / display
+    validate_socket(path, os.getuid())
+    return path
+
+
+def validate_socket(path, uid):
+    if (not path.is_absolute() or any(char in str(path) for char in "\r\n")
+            or not path.is_socket() or path.stat().st_uid != uid):
+        raise ValueError(f"expected a Wayland socket owned by UID {uid}: {path}")
+
+
+def systemd_status(instance):
+    fields = ("Description", "Transient", "ActiveState", "SubState", "StatusText")
+    values = dict(line.split("=", 1) for line in
+                  output("systemctl", "show", instance.unit,
+                         *(f"--property={field}" for field in fields)).splitlines())
+    if values["Description"] == instance.tag and values["Transient"] == "yes":
+        text = values.get("StatusText", "")
+        target = f"{IPv4Address(text.removeprefix('ADB '))}:5555" if text.startswith("ADB ") else None
+        return values["ActiveState"], values["SubState"], target
+    if values["ActiveState"] != "inactive" or values["Description"] != instance.unit:
+        raise RuntimeError(f"systemd unit name is already in use: {instance.unit}")
+    return "inactive", "dead", None
+
+
+def systemd_command(args):
+    # ExecStopPost uses systemd unit syntax. Main argv uses systemd-run directly.
+    return " ".join(json.dumps(str(arg), ensure_ascii=False).replace("%", "%%").replace("$", "$$")
+                    for arg in args)
+
+
+def start(instance, images, address, width, height, display, adb_key):
+    active, _, _ = systemd_status(instance)
+    if active != "inactive":
+        raise RuntimeError(f"{instance.name} is {active}; stop it before starting again")
+    worker = Path(__file__).resolve()
+    adb = shutil.which("adb")
+    command = [Path(sys.executable).resolve(), worker, instance.name, str(instance.uid)]
+    properties = (
+        f"RuntimeDirectory={instance.unit_base}",
+        "RuntimeDirectoryMode=0711",
+        f"StateDirectory={instance.state.relative_to('/var/lib')}",
+        "StateDirectoryMode=0700",
+        "PrivateMounts=yes",
+        "Delegate=yes",
+        "KillMode=mixed",
+        "TimeoutStartSec=160",
+        "TimeoutStopSec=25",
+        f"ExecStopPost={systemd_command([*command, 'cleanup'])}",
+    )
+    run(*sudo_command(), "systemd-run", "--unit", instance.unit, "--description", instance.tag,
+        "--service-type=notify", "--collect", "--expand-environment=false",
+        *(f"--property={entry}" for entry in properties),
+        *command, "serve", images, str(address), str(width), str(height), display, adb_key or "",
+        Path(adb).resolve() if adb else "", os.environ.get("ADB_VENDOR_KEYS", ""),
+        timeout=190)
+
+
+def stop(instance):
+    active, _, _ = systemd_status(instance)
+    if active != "inactive":
+        run(*sudo_command(), "systemctl", "stop", instance.unit, timeout=40)
+
+
+def delegate_cgroup(instance):
+    # Keep Android and its LXC monitor in the systemd unit. The worker lives
+    # in a leaf so the unit can delegate cgroup controllers to Android.
+    path = next((line.removeprefix("0::/") for line in Path("/proc/self/cgroup").read_text().splitlines()
+                 if line.startswith("0::/")), "")
+    if Path(path).name != instance.unit:
+        raise RuntimeError("expected a delegated cgroup v2 systemd service")
+    group = Path("/sys/fs/cgroup") / path
+    supervisor = group / "supervisor"
+    supervisor.mkdir()
+    (supervisor / "cgroup.procs").write_text(str(os.getpid()))
+    controllers = (group / "cgroup.controllers").read_text().split()
+    if controllers:
+        (group / "cgroup.subtree_control").write_text(" ".join(f"+{name}" for name in controllers))
+    return path
+
+
+def mount_images(instance, images):
+    rootfs = instance.runtime / "rootfs"
+    rootfs.mkdir()
+    for partition, filename in zip(("system", "vendor"), IMAGE_FILES):
+        lower = instance.runtime / partition
+        upper = instance.state / "overlay" / partition
+        work = instance.state / "work" / partition
+        for directory in (lower, upper, work):
+            directory.mkdir(parents=True, exist_ok=True)
+        run("mount", "-o", "ro,loop", images / filename, lower)
+        target = rootfs if partition == "system" else rootfs / "vendor"
+        run("mount", "-t", "overlay", "overlay", "-o",
+            f"lowerdir={lower},upperdir={upper},workdir={work}", target)
+    return rootfs
+
+
+def mount_binder(instance):
+    binderfs = instance.runtime / "binder"
+    binderfs.mkdir()
+    run("mount", "-t", "binder", "binder", binderfs)
+    # Compatibility with both empty C binderfs and Rust binderfs with precreated nodes.
+    with (binderfs / "binder-control").open("rb") as control:
+        for name in BINDER_DEVICES:
+            node = binderfs / name
+            if not node.is_char_device():
+                fcntl.ioctl(control, 0xC1086201, struct.pack("256sII", name.encode(), 0, 0))
+            node.chmod(0o666)
+    return binderfs
+
+
+def lxc_path(path):
+    return str(path).replace("\\", r"\134").replace(" ", r"\040").replace("\t", r"\011")
+
+
+def adb_public_key(path):
+    with path.open("rb") as handle:
+        fields = handle.read(4096).split(maxsplit=1)
+    try:
+        if fields and len(base64.b64decode(fields[0], validate=True)) == 524:
+            return fields[0].decode("ascii")
+    except binascii.Error:
+        pass
+    raise ValueError(f"{path} is not an ADB public key")
+
+
+def write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key):
+    data = instance.state / "data"
+    data.mkdir(exist_ok=True)
+    account = pwd.getpwuid(instance.uid)
+    props = {
+        "sys.use_memfd": "true",
+        "ro.adb.secure": 1,
+        "ro.debuggable": 0,
+        "ro.opengles.version": 196610,
+        "ro.vndk.lite": "true",
+        "debug.stagefright.ccodec": 0,
+        "waydroid.updater.disabled": "true",
+        "waydroid.host.user": account.pw_name,
+        "waydroid.host.uid": instance.uid,
+        "waydroid.host.gid": account.pw_gid,
+        "waydroid.host_data_path": data,
+        "waydroid.background_start": "false",
+        "waydroid.xdg_runtime_dir": "/run/xdg",
+        "waydroid.wayland_display": "wayland-0",
+        "waydroid.stub_sensors_hal": 1,
+        "persist.waydroid.multi_windows": "false",
+        "persist.waydroid.width": width,
+        "persist.waydroid.height": height,
+        "persist.adb.tcp.port": 5555,
+    }
+    render = next(iter(sorted(Path("/dev/dri").glob("renderD*"))), None)
+    props.update({
+        "ro.hardware.gralloc": "gbm" if render else "default",
+        "ro.hardware.egl": "mesa" if render else "swiftshader",
+    })
+    if render:
+        props["gralloc.gbm.device"] = render
+    pulse = Path("/run/user") / str(instance.uid) / "pulse/native"
+    if pulse.is_socket():
+        props["waydroid.pulse_runtime_path"] = "/run/xdg/pulse"
+
+    directory = instance.lxc / instance.name
+    directory.mkdir(parents=True, mode=0o700)
+    prop_file = directory / "waydroid.prop"
+    prop_file.write_text("".join(f"{key}={value}\n" for key, value in props.items()))
+    stock = "\n".join((WAYDROID_CONFIGS / name).read_text()
+                      for name in ("config_base", "config_3", "config_4"))
+    managed = {
+        "lxc.rootfs.path": rootfs,
+        "lxc.arch": platform.machine(),
+        "lxc.uts.name": f"waydroid-{instance.name}",
+        "lxc.cgroup.dir": cgroup,
+        "lxc.seccomp.profile": WAYDROID_CONFIGS / "waydroid.seccomp",
+        "lxc.net.0.link": instance.bridge,
+        "lxc.net.0.hwaddr": instance.mac,
+    }
+    config = ["# Based on the installed Waydroid LXC templates."]
+    for line in stock.splitlines():
+        key = line.partition("=")[0].strip()
+        if key not in managed and key not in ("lxc.include", "lxc.hook.post-stop"):
+            config.append(line)
+    config.extend(f"{key} = {value}" for key, value in managed.items())
+
+    def entry(source, target, kind, options):
+        config.append(f"lxc.mount.entry = {lxc_path(source)} {target} {kind} {options} 0 0")
+
+    entry("tmpfs", "dev", "tmpfs", "nosuid")
+    for source in ("/dev/null", "/dev/zero", "/dev/full", "/dev/tty", "/dev/fuse",
+                   "/dev/uhid", "/dev/net/tun", render, *sorted(Path("/dev/dma_heap").glob("*"))):
+        if source and Path(source).exists():
+            entry(source, str(source).lstrip("/"), "none", "bind,create=file")
+    for name in BINDER_DEVICES:
+        entry(binderfs / name, f"dev/{name}", "none", "bind,create=file")
+    entry("none", "dev/pts", "devpts", "newinstance,mode=644,ptmxmode=666,create=dir")
+    for target in ("mnt_extra", "tmp", "var", "run", "run/xdg"):
+        entry("tmpfs", target, "tmpfs", "nodev,create=dir")
+    entry(display, "run/xdg/wayland-0", "none", "bind,ro,create=file")
+    if pulse.is_socket():
+        entry(pulse, "run/xdg/pulse/native", "none", "bind,ro,create=file")
+    entry(data, "data", "none", "bind")
+    entry(prop_file, "vendor/waydroid.prop", "none", "bind,ro,create=file")
+    if adb_key:
+        key_file = directory / "adb_keys"
+        key_file.write_text(adb_public_key(adb_key) + "\n")
+        entry(key_file, "adb_keys", "none", "bind,ro,create=file")
+    (directory / "config").write_text("\n".join(config) + "\n")
+
+
+def bridge_alias(instance):
+    try:
+        return (Path("/sys/class/net") / instance.bridge / "ifalias").read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def cleanup_network(instance):
+    for family in ("bridge", "inet"):
+        result = subprocess.run(["nft", "-j", "list", "table", family, instance.firewall],
+                                capture_output=True, text=True, timeout=12)
+        if result.returncode == 0:
+            table = next(entry["table"] for entry in json.loads(result.stdout)["nftables"]
+                         if "table" in entry)
+            if table.get("comment") == instance.tag:
+                run("nft", "delete", "table", family, instance.firewall)
+    if bridge_alias(instance) == instance.tag:
+        run("ip", "link", "delete", "dev", instance.bridge)
+
+
+def start_network(instance, address, children):
+    bridge = instance.bridge
+    tap = f"wmtap-{instance.name}"
+    network = address.network
+    host, gateway, dns = (network.network_address + offset for offset in (1, 2, 3))
+
+    # Serialize route validation and bridge creation across simultaneous starts.
+    with open("/run/lock/waydroid-manager.lock", "a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        overlap = overlapping_routes(network)
+        if overlap:
+            raise ValueError(f"{network} overlaps host routes: {', '.join(overlap)}")
+        run("ip", "link", "add", "name", bridge, "type", "bridge")
+        try:
+            run("ip", "link", "set", "dev", bridge, "alias", instance.tag)
+        except (OSError, subprocess.SubprocessError, StopRequested):
+            run("ip", "link", "delete", "dev", bridge)
+            raise
+        run("ip", "address", "add", f"{host}/{network.prefixlen}", "dev", bridge)
+        run("ip", "link", "set", "dev", bridge, "up")
+
+    # The TAP belongs to the slirp process through its fd. Dropping DHCP requests
+    # to it lets dnsmasq issue only the reservation for this profile's configured IP.
+    with open("/dev/net/tun", "r+b", buffering=0) as tun:
+        fcntl.ioctl(tun, 0x400454CA, struct.pack("16sH22x", tap.encode(), 0x0002 | 0x1000 | 0x8000))
+        rules = f'''
+create table bridge {instance.firewall} {{
+    comment "{instance.tag}"
+    chain forward {{
+        type filter hook forward priority -300; policy accept;
+        oifname "{tap}" udp sport 68 udp dport 67 drop
+    }}
+}}
+create table inet {instance.firewall} {{
+    comment "{instance.tag}"
+    chain forward {{
+        type filter hook forward priority -10; policy accept;
+        iifname "{bridge}" drop
+        oifname "{bridge}" drop
+    }}
+}}
+'''
+        run("nft", "-f", "-", input=rules)
+        run("ip", "link", "set", "dev", tap, "master", bridge, "up")
+        children.append(subprocess.Popen(
+            ["slirp4netns", "--netns-type=tapfd", f"--cidr={network}",
+             "--disable-host-loopback", str(tun.fileno())], pass_fds=(tun.fileno(),),
+            user="nobody", group=pwd.getpwnam("nobody").pw_gid, extra_groups=[]))
+
+    children.append(subprocess.Popen(
+        ["dnsmasq", "--conf-file=/dev/null", "--keep-in-foreground", "--port=0",
+         f"--interface={bridge}", "--bind-interfaces", "--dhcp-authoritative",
+         f"--dhcp-range={network.network_address},static,{network.netmask}",
+         f"--dhcp-host={instance.mac},{address.ip},infinite",
+         f"--dhcp-option=3,{gateway}", f"--dhcp-option=6,{dns}", "--leasefile-ro"]))
+
+
+def notify_ready(ip):
+    address = os.environ["NOTIFY_SOCKET"]
+    message = f"READY=1\nSTATUS=ADB {ip}".encode()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+        client.sendto(message, "\0" + address[1:] if address.startswith("@") else address)
+
+
+def start_adb_server(instance, binary, vendor_keys):
+    account = pwd.getpwuid(instance.uid)
+    directory = instance.adb_socket.parent
+    directory.mkdir(mode=0o700)
+    os.chown(directory, instance.uid, account.pw_gid)
+    environment = {"PATH": os.defpath, "ADB_MDNS_AUTO_CONNECT": "0"}
+    if vendor_keys:
+        environment["ADB_VENDOR_KEYS"] = vendor_keys
+    return subprocess.Popen(
+        [binary, "-L", f"localfilesystem:{instance.adb_socket}",
+         "--one-device", f"{instance.unit_base}-network", "server", "nodaemon"],
+        user=instance.uid, group=account.pw_gid, extra_groups=[], env=environment)
+
+
+class StopRequested(Exception):
+    pass
+
+
+def request_stop(_sig, _frame):
+    raise StopRequested
+
+
+def check_children(children):
+    for child in children:
+        if child.poll() is not None:
+            raise RuntimeError(f"{child.args[0]} exited with status {child.returncode}")
+
+
+def guest(instance, *args):
+    return output(*instance.lxc_command("attach", "--clear-env", "--",
+                                        "/system/bin/" + args[0], *args[1:]), timeout=6)
+
+
+def wait_for_boot(instance, children, address, width, height):
+    deadline = time.monotonic() + BOOT_TIMEOUT
+    while time.monotonic() < deadline:
+        check_children(children)
+        try:
+            ready = guest(instance, "getprop", "sys.boot_completed") == "1"
+            if ready:
+                ready = str(address) in guest(instance, "ip", "-o", "-4", "address",
+                                              "show", "dev", "eth0").split()
+                if ready:
+                    break
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(1)
+    else:
+        raise RuntimeError(f"Android did not boot with {address} within {BOOT_TIMEOUT} seconds")
+
+    guest(instance, "wm", "size", f"{width}x{height}")
+    guest(instance, "setprop", "waydroid.active_apps", "Waydroid")
+    # Check the actual endpoint before the CLI reports a successful launch.
+    while time.monotonic() < deadline:
+        check_children(children)
+        try:
+            with socket.create_connection((str(address.ip), 5555), timeout=1):
+                return
+        except OSError:
+            time.sleep(1)
+    raise RuntimeError(f"ADB endpoint {address.ip}:5555 did not open")
+
+
+def serve(instance, images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys):
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    children = []
+    lxc = None
+    adb_server = None
+    log = instance.runtime / "lxc.log"
+    try:
+        validate_socket(display, instance.uid)
+        session_socket = display.stat()
+        cgroup = delegate_cgroup(instance)
+        run("mount", "--make-rprivate", "/")
+        rootfs = mount_images(instance, images)
+        binderfs = mount_binder(instance)
+        write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key)
+        start_network(instance, address, children)
+        lxc = subprocess.Popen(instance.lxc_command("start", "-F", "-l", "INFO", "-o", log))
+        children.append(lxc)
+        wait_for_boot(instance, children, address, width, height)
+        if adb_binary:
+            adb_server = start_adb_server(instance, adb_binary, adb_vendor_keys)
+            deadline = time.monotonic() + 4
+            while (not instance.adb_socket.is_socket() and adb_server.poll() is None
+                   and time.monotonic() < deadline):
+                time.sleep(0.05)
+            if not instance.adb_socket.is_socket():
+                print("Private ADB server did not open its socket.", file=sys.stderr, flush=True)
+        print(f"Android ready at {address.ip}:5555 ({width}x{height})", flush=True)
+        notify_ready(address.ip)
+        while True:
+            time.sleep(1)
+            check_children(children)
+            if not os.path.samestat(session_socket, display.stat()):
+                raise RuntimeError(f"Wayland display closed: {display}")
+    except StopRequested:
+        pass
+    except Exception:
+        if log.exists():
+            print("\n".join(log.read_text(errors="replace").splitlines()[-50:]), flush=True)
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            if lxc and lxc.poll() is None:
+                try:
+                    run(*instance.lxc_command("stop", "-t", "8"), timeout=10)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    run(*instance.lxc_command("stop", "-k"), timeout=6)
+        finally:
+            for child in children:
+                child.terminate()
+            if adb_server:
+                adb_server.terminate()
+
+
+def main():
+    # Entry points are started as transient system services by wmctl.
+    if os.geteuid() != 0 or len(sys.argv) < 4:
+        raise ValueError("expected a privileged Waydroid Manager service")
+    name, uid, action, *args = sys.argv[1:]
+    if not re.fullmatch(r"[a-z][a-z0-9]{0,5}", name) or not uid.isdecimal() or int(uid) == 0:
+        raise ValueError("invalid instance name or desktop user ID")
+    instance = Instance(name, int(uid))
+    if action == "cleanup":
+        cleanup_network(instance)
+    elif action == "serve" and os.environ.get("RUNTIME_DIRECTORY") == str(instance.runtime):
+        images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys = args
+        serve(instance, Path(images), IPv4Interface(address), int(width), int(height),
+              Path(display), Path(adb_key) if adb_key else None, adb_binary, adb_vendor_keys)
+    else:
+        raise ValueError("unexpected Waydroid Manager service invocation")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f"wmctl: {error}")
