@@ -22,6 +22,17 @@ import wmlease
 
 WMCTL = Path(__file__).resolve().with_name("wmctl")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+Orientation = Literal["portrait", "landscape"]
+
+
+def launch_options(headless, width, height, orientation):
+    options = []
+    if headless is not None:
+        options.append("--headless" if headless else "--window")
+    for flag, value in (("--width", width), ("--height", height), ("--orientation", orientation)):
+        if value is not None:
+            options.extend((flag, str(value)))
+    return options
 
 
 def command_text(output):
@@ -113,21 +124,28 @@ def server_for(config, allowed_profile, testing_agent):
 
     if testing_agent:
         @mcp.tool(structured_output=True)
-        async def waydroid_claim(profile: str | None = None, headless: bool = True) -> dict[str, str | int | bool]:
-            """Reserve and boot the first free test profile. Specify a profile for a particular display."""
+        async def waydroid_claim(profile: str | None = None, headless: bool = True,
+                                 width: int | None = None, height: int | None = None,
+                                 orientation: Orientation | None = None) -> dict[str, str | int | bool]:
+            """Reserve and boot any free test profile. Set width, height or portrait/landscape for this boot."""
             nonlocal reservation
+            options = launch_options(headless, width, height, orientation)
             async with gate:
                 if reservation is not None:
                     if profile not in (None, reservation[0]):
                         raise ToolError(f"Release {reservation[0]} before claiming another profile.")
                     status, = await get_status(reservation[0])
                     if status["state"] == "inactive":
-                        await wmctl("start", reservation[0], "--headless" if headless else "--window", timeout=255)
+                        await wmctl("start", reservation[0], *options, timeout=255)
                         status, = await get_status(reservation[0])
+                    elif width is not None or height is not None or orientation:
+                        raise ToolError("Use waydroid_profile_action restart to resize the running test profile.")
                     return {key: status[key] for key in ("profile", "adb_target", "width", "height", "headless")}
                 for candidate in await get_status():
                     name = candidate["profile"]
-                    if not candidate["available"] or (profile is not None and profile != name):
+                    free = candidate["testing"] and candidate["state"] == "inactive" and not candidate["reserved_by"]
+                    if (not free or (profile is not None and profile != name)
+                            or (not candidate["available"] and not height)):
                         continue
                     fd = wmlease.reserve(candidate["instance"], testing_agent)
                     if fd is None:
@@ -136,7 +154,7 @@ def server_for(config, allowed_profile, testing_agent):
                         current, = await get_status(name)
                         if current["state"] != "inactive":
                             continue
-                        await wmctl("start", name, "--headless" if headless else "--window", timeout=255)
+                        await wmctl("start", name, *options, timeout=255)
                         reservation = name, fd
                         current, = await get_status(name)
                         return {key: current[key] for key in ("profile", "adb_target", "width", "height", "headless")}
@@ -154,13 +172,12 @@ def server_for(config, allowed_profile, testing_agent):
 
     @mcp.tool()
     async def waydroid_profile_action(profile: str, action: Literal["start", "stop", "restart"],
-                                      headless: bool | None = None) -> str:
-        """Start, stop or restart a named profile. Starting waits for Android and its ADB port."""
+                                      headless: bool | None = None, width: int | None = None,
+                                      height: int | None = None, orientation: Orientation | None = None) -> str:
+        """Start, stop or restart a profile. Set width, height or portrait/landscape on a start or restart."""
         async with gate:
             check_profile(profile)
-            options = ()
-            if headless is not None and action != "stop":
-                options = ("--headless" if headless else "--window",)
+            options = launch_options(headless, width, height, orientation) if action != "stop" else ()
             result = await wmctl(action, profile, *options, timeout=305)
         return command_text(result.stdout) or f"{profile} stopped."
 

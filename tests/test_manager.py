@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import wmlease
+import wmworkarea
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -18,7 +19,7 @@ def run(*args, env=None):
 
 class ProfileTests(unittest.TestCase):
     def test_plan_shares_images_and_keeps_writable_paths_and_targets_separate(self):
-        result = run(ROOT / "wmctl", "plan")
+        result = run(ROOT / "wmctl", "plan", env=dict(os.environ, WMCTL_WORKAREA_HEIGHT="1048"))
         self.assertEqual(result.returncode, 0, result.stderr)
         profiles = {row["profile"]: row for row in json.loads(result.stdout)}
         first, second = profiles["agent-1"], profiles["agent-2"]
@@ -31,8 +32,24 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(first["adb_target"], "192.168.231.10:5555")
         self.assertEqual(first["gateway"], "192.168.231.2")
         self.assertEqual(first["configured_height"], 0)
-        self.assertEqual(first["android_display"]["persist.waydroid.height"], 854)
+        self.assertEqual(first["android_display"]["persist.waydroid.height"], 1048)
         self.assertTrue(first["headless"])
+
+    def test_workarea_excludes_cosmic_outer_gaps_from_maximized_geometry(self):
+        with TemporaryDirectory() as temporary:
+            config = Path(temporary) / "cosmic"
+            mode = config / "com.system76.CosmicTheme.Mode/v1/is_dark"
+            gaps = config / "com.system76.CosmicTheme.Dark/v2/gaps"
+            mode.parent.mkdir(parents=True)
+            gaps.parent.mkdir(parents=True)
+            mode.write_text("true")
+            gaps.write_text("(6, 8)")
+            env = {"WAYLAND_DISPLAY": "wayland-test", "XDG_CURRENT_DESKTOP": "COSMIC",
+                   "XDG_CONFIG_HOME": temporary}
+            with patch.dict(os.environ, {wmworkarea.HEIGHT_ENV: ""}), \
+                    patch("wmworkarea.desktop_environment", return_value=env), \
+                    patch("wmworkarea.maximized_height", return_value=1048):
+                self.assertEqual(wmworkarea.height(), 1036)
 
     @unittest.skipIf(os.getuid() == 0, "profile creation is a desktop-user command")
     def test_add_headless_profile_skips_occupied_routes_and_keeps_original_config(self):

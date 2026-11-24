@@ -135,6 +135,14 @@ def systemd_status(instance):
     return "inactive", "dead", None
 
 
+def display_size(instance):
+    try:
+        width, height = (instance.runtime / "display-size").read_text().split()
+        return int(width), int(height)
+    except (FileNotFoundError, ValueError):
+        return None
+
+
 def systemd_command(args):
     # ExecStopPost uses systemd unit syntax. Main argv uses systemd-run directly.
     return " ".join(json.dumps(str(arg), ensure_ascii=False).replace("%", "%%").replace("$", "$$")
@@ -628,6 +636,7 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
             if not instance.adb_socket.is_socket():
                 print("Private ADB server did not open its socket.", file=sys.stderr, flush=True)
         print(f"Android ready at {address.ip}:5555 ({width}x{height})", flush=True)
+        (instance.runtime / "display-size").write_text(f"{width} {height}\n")
         notify_ready(address.ip)
         while True:
             time.sleep(1)

@@ -25,13 +25,15 @@ window and connect again. You can also connect directly with `adb connect
 
 | Profile | Android IP | ADB target | Resolution |
 | --- | --- | --- | --- |
-| `agent-1` | `192.168.231.10` | `192.168.231.10:5555` | 480 × 854 |
+| `agent-1` | `192.168.231.10` | `192.168.231.10:5555` | 480 × desktop work area |
 | `agent-2` | `192.168.232.10` | `192.168.232.10:5555` | 1920 × 1080 |
 | `personal` | `192.168.233.10` | `192.168.233.10:5555` | 1280 × 720 |
 
-Profiles start headless by default. `agent-1` uses `height = 0` to calculate
-an even 9:16 portrait height from its width. Use `wmctl status` to see whether
-a testing profile is available or reserved.
+Profiles start headless by default. For `agent-1`, `height = 0` uses the
+desktop work-area height at boot. It excludes desktop panels and COSMIC's
+configured outer window gaps. Set `WMCTL_WORKAREA_HEIGHT` on a host without
+a measurable desktop work area. Use `wmctl status` to see whether a testing
+profile is available or reserved.
 
 Start `agent-2` the same way while `agent-1` is running. Use `./wmctl restart
 agent-1` to apply configuration changes and keep the profile's Android data.
@@ -51,6 +53,9 @@ wmctl attach build-test
 `add` picks an unused private subnet. Pass `--address 192.168.238.20/24`
 to choose one explicitly. Use `start PROFILE --headless` or `--window`
 to override the configured display mode for one launch.
+Use `--width` and `--height` on `start` or `restart` to set the Android
+display size for that boot. Use `--orientation portrait` or
+`--orientation landscape` to arrange the dimensions.
 
 Headless profiles use a dedicated Gamescope compositor supervised by the same
 system service as Android. Closing the scrcpy viewer leaves that compositor
@@ -118,6 +123,9 @@ Register `wmctl mcp --testing AGENT_NAME` for shared Android testing.
 `testing = true`, and returns its ADB serial. Use that serial explicitly
 for ADB and Flutter. `waydroid_release` stops the profile and frees it.
 Use `waydroid_profiles` to see each profile's availability and reservation owner.
+Pass `width`, `height` or `orientation` to `waydroid_claim` or to a lifecycle
+start or restart. For example, `{"width": 1080, "height": 1920}` claims a
+free profile as a portrait tablet.
 
 Example client configuration for an agent assigned to one instance.
 
