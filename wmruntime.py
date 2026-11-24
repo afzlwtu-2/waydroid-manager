@@ -33,12 +33,14 @@ DEPENDENCIES = ("systemd-run", "systemctl", "lxc-start", "lxc-stop", "lxc-attach
 BINDER_DEVICES = ("binder", "hwbinder", "vndbinder")
 BOOT_TIMEOUT = 130
 START_TIMEOUT = 255
+DISPOSABLE_INSTANCE = re.compile(r"wd[0-9a-f]{4}")
 
 
 @dataclass(frozen=True)
 class Instance:
     name: str
     uid: int
+    disposable: bool = False
 
     @property
     def unit_base(self):
@@ -66,7 +68,10 @@ class Instance:
 
     @property
     def state(self):
-        return Path("/var/lib/waydroid-manager") / str(self.uid) / self.name
+        parent = Path("/var/lib/waydroid-manager") / str(self.uid)
+        if self.disposable:
+            parent /= "disposable"
+        return parent / self.name
 
     @property
     def lxc(self):
@@ -177,6 +182,7 @@ def start(instance, images, address, width, height, display, adb_key, magisk, im
         Path(adb).resolve() if adb else "", os.environ.get("ADB_VENDOR_KEYS", ""), magisk or "",
         Path(compositor).resolve() if compositor else "", "yes" if imported_stock else "no",
         "" if media_percent is None else str(media_percent),
+        *(('disposable',) if instance.disposable else ()),
         timeout=START_TIMEOUT)
 
 
@@ -184,6 +190,37 @@ def stop(instance):
     active, _, _ = systemd_status(instance)
     if active != "inactive":
         run(*sudo_command(), "systemctl", "stop", instance.unit, timeout=40)
+
+
+def delete_disposable_state(instance):
+    if not instance.disposable or not DISPOSABLE_INSTANCE.fullmatch(instance.name):
+        raise ValueError("only disposable instance data can be deleted")
+    worker = Path(__file__).resolve()
+    run(*sudo_command(), Path(sys.executable).resolve(), worker, instance.name,
+        str(instance.uid), "delete-disposable", timeout=120)
+
+
+def remove_disposable_state(instance):
+    if not instance.disposable or not DISPOSABLE_INSTANCE.fullmatch(instance.name):
+        raise ValueError("only disposable instance data can be deleted")
+    active, _, _ = systemd_status(instance)
+    if (active != "inactive" or instance.runtime.exists()
+            or (Path("/sys/class/net") / instance.bridge).exists()):
+        raise ValueError(f"instance {instance.name} still has an active runtime; stop it before deleting")
+    state = instance.state
+    if state.resolve() != state:
+        raise ValueError(f"refusing to delete a redirected path: {state}")
+    try:
+        mode = state.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(mode):
+        raise ValueError(f"expected an instance data directory: {state}")
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        mount = Path(line.split()[4])
+        if mount == state or state in mount.parents:
+            raise ValueError(f"refusing to delete mounted instance data: {mount}")
+    shutil.rmtree(state)
 
 
 def install_system_agent_guard():
@@ -684,12 +721,18 @@ def main():
     instance = Instance(name, int(uid))
     if action == "cleanup":
         cleanup_network(instance)
+    elif action == "delete-disposable" and not args:
+        remove_disposable_state(Instance(name, int(uid), disposable=True))
     elif action == "import-stock":
         images, = args
         copy_stock(instance, Path(images))
     elif action == "serve" and os.environ.get("RUNTIME_DIRECTORY") == str(instance.runtime):
         (images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys,
-         magisk, compositor, imported_stock, media_percent) = args
+         magisk, compositor, imported_stock, media_percent, *mode) = args
+        if mode:
+            if mode != ["disposable"] or not DISPOSABLE_INSTANCE.fullmatch(name) or imported_stock == "yes":
+                raise ValueError("invalid disposable service invocation")
+            instance = Instance(name, int(uid), disposable=True)
         serve(instance, Path(images), IPv4Interface(address), int(width), int(height),
               Path(display) if display else None, Path(adb_key) if adb_key else None, adb_binary,
               adb_vendor_keys, Path(magisk) if magisk else None, compositor, imported_stock == "yes",

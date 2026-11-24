@@ -1,5 +1,6 @@
 """Per-user testing profile reservations backed by process-held flock locks."""
 
+from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
@@ -36,3 +37,14 @@ def reserve(instance, label):
         os.close(fd)
         raise
     return fd
+
+
+@contextmanager
+def lifecycle_lock(instance):
+    fd = reserve(f"{instance}.lifecycle", "lifecycle")
+    if fd is None:
+        raise ValueError(f"instance {instance} has a lifecycle operation in progress")
+    try:
+        yield
+    finally:
+        os.close(fd)

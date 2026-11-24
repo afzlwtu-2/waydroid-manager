@@ -2,7 +2,7 @@
 """Launch and manage isolated Waydroid profiles."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import fcntl
 from functools import partial
@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -42,10 +43,11 @@ class Profile:
     headless: bool = True
     imported_stock: bool = False
     testing: bool = False
+    disposable: bool = False
 
     @property
     def backend(self):
-        return runtime.Instance(self.instance, os.getuid())
+        return runtime.Instance(self.instance, os.getuid(), self.disposable)
 
     @property
     def adb_target(self):
@@ -72,6 +74,7 @@ class Profile:
             "headless": self.headless,
             "imported_stock": self.imported_stock,
             "testing": self.testing,
+            "disposable": self.disposable,
             "configured_height": self.height,
             "android_display": {
                 "persist.waydroid.width": self.width,
@@ -86,9 +89,9 @@ def load_profiles(path):
     images = Path(config["images"]["directory"])
     if not images.is_absolute():
         raise ValueError("images.directory must be an absolute path")
-    entries = config["profiles"]
-    if not isinstance(entries, dict) or not entries:
-        raise ValueError("configure at least one agent profile")
+    entries = config.get("profiles", {})
+    if not isinstance(entries, dict):
+        raise ValueError("profiles must be a TOML table")
     profiles = {}
     instances = set()
     networks = [STOCK_NETWORK]
@@ -96,8 +99,9 @@ def load_profiles(path):
         imported = entry.get("imported_stock", False)
         headless = entry.get("headless", True)
         testing = entry.get("testing", False)
-        if any(type(value) is not bool for value in (imported, headless, testing)):
-            raise ValueError(f"{name}: imported_stock, headless and testing must be booleans")
+        disposable = entry.get("disposable", False)
+        if any(type(value) is not bool for value in (imported, headless, testing, disposable)):
+            raise ValueError(f"{name}: imported_stock, headless, testing and disposable must be booleans")
         if imported and testing:
             raise ValueError(f"{name}: imported stock profiles cannot join the testing pool")
         if name == "default" or not PROFILE_NAME.fullmatch(name):
@@ -105,6 +109,8 @@ def load_profiles(path):
         instance = entry["instance"]
         if instance == "default" or not re.fullmatch(r"[a-z][a-z0-9]{0,5}", instance):
             raise ValueError(f"{name}: instance must use 1–6 lowercase letters or digits")
+        if disposable and (not runtime.DISPOSABLE_INSTANCE.fullmatch(instance) or imported):
+            raise ValueError(f"{name}: disposable profiles require a dedicated instance ID assigned by wmctl")
         if instance in instances:
             raise ValueError(f"{name}: duplicate instance {instance}")
         address = ip_interface(entry["address"])
@@ -121,7 +127,8 @@ def load_profiles(path):
         key = Path(entry["adb_public_key"]).expanduser() if "adb_public_key" in entry else None
         if key is not None and not key.is_absolute():
             key = path.resolve().parent / key
-        profiles[name] = Profile(name, instance, address, width, height, key, headless, imported, testing)
+        profiles[name] = Profile(name, instance, address, width, height, key, headless, imported, testing,
+                                 disposable)
         instances.add(instance)
         networks.append(address.network)
     return images, profiles
@@ -161,7 +168,20 @@ def new_profile(config, args, import_stock=False):
             raise ValueError(f"profile already exists: {args.profile}")
         if not PROFILE_NAME.fullmatch(args.profile):
             raise ValueError(f"invalid profile name: {args.profile}")
-        instance = args.instance or "wm" + hashlib.sha256(args.profile.encode()).hexdigest()[:4]
+        disposable = getattr(args, "disposable", False)
+        if disposable:
+            if args.instance is not None:
+                raise ValueError("wmctl assigns the instance ID for a disposable profile")
+            taken_ids = {profile.instance for profile in profiles.values()}
+            for _ in range(16):
+                instance = "wd" + secrets.token_hex(2)
+                backend = runtime.Instance(instance, os.getuid(), disposable=True)
+                if instance not in taken_ids and not backend.state.exists() and not backend.runtime.exists():
+                    break
+            else:
+                raise ValueError("could not allocate a fresh disposable instance ID")
+        else:
+            instance = args.instance or "wm" + hashlib.sha256(args.profile.encode()).hexdigest()[:4]
         address = args.address
         if address is None:
             taken = {profile.address.network for profile in profiles.values()} | {STOCK_NETWORK}
@@ -177,6 +197,8 @@ def new_profile(config, args, import_stock=False):
                   "imported_stock": import_stock, "testing": getattr(args, "testing", False)}
         if args.adb_public_key is not None:
             values["adb_public_key"] = args.adb_public_key
+        if disposable:
+            values["disposable"] = True
         entry = f"\n[profiles.{args.profile}]\n" + "".join(
             f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in values.items())
         with staged_config(config, text.rstrip() + "\n" + entry) as draft:
@@ -190,6 +212,12 @@ def new_profile(config, args, import_stock=False):
             os.replace(draft, config)
             os.fsync(guard)
             return profile
+
+
+def profile_header(name):
+    key = re.escape(name)
+    return re.compile(r"(^[ \t]*\[{1,2}[ \t]*(?:profiles|\"profiles\"|'profiles')[ \t]*\.[ \t]*)"
+                      rf"(?:{key}|\"{key}\"|'{key}')(?=[ \t]*[.\]])", flags=re.MULTILINE)
 
 
 def rename_profile(config, old, new, testing_only):
@@ -215,10 +243,7 @@ def rename_profile(config, old, new, testing_only):
             expected["profiles"] = {new if name == old else name: values
                                     for name, values in expected["profiles"].items()}
             # Preserve comments, values and profile order when changing table keys.
-            key = re.escape(old)
-            table = (r"(^[ \t]*\[{1,2}[ \t]*(?:profiles|\"profiles\"|'profiles')[ \t]*\.[ \t]*)"
-                     rf"(?:{key}|\"{key}\"|'{key}')(?=[ \t]*[.\]])")
-            renamed, changed = re.subn(table, lambda match: match[1] + new, text, flags=re.MULTILINE)
+            renamed, changed = profile_header(old).subn(lambda match: match[1] + new, text)
             if not changed or tomllib.loads(renamed) != expected:
                 raise ValueError(f"rename requires a separate [profiles.{old}] TOML table")
             with staged_config(config, renamed) as draft:
@@ -227,6 +252,57 @@ def rename_profile(config, old, new, testing_only):
         finally:
             if lease is not None:
                 os.close(lease)
+
+
+def delete_profile(config, name, testing_only):
+    with locked_config(config) as (config, guard):
+        _, profiles = load_profiles(config)
+        if name not in profiles:
+            raise ValueError(f"unknown profile {name!r}")
+        profile = profiles[name]
+        if not profile.disposable or (testing_only and not profile.testing):
+            raise ValueError(f"{name}: only disposable profiles can be deleted from this client")
+        lease = wmlease.reserve(profile.instance, "delete")
+        if lease is None:
+            raise ValueError(f"{name} is reserved; release it before deleting")
+        try:
+            with wmlease.lifecycle_lock(profile.instance):
+                text = config.read_text()
+                expected = tomllib.loads(text)
+                del expected["profiles"][name]
+                header = profile_header(name)
+                kept = []
+                for block in re.split(r"(?m)(?=^[ \t]*\[)", text):
+                    if not header.match(block):
+                        kept.append(block)
+                    else:
+                        # Keep trailing blank lines and comments before the next table.
+                        suffix = re.search(r"(?:^[ \t]*(?:#.*)?\n)*\Z", block, flags=re.MULTILINE)
+                        kept.append(suffix[0])
+                updated = "".join(kept)
+                actual = tomllib.loads(updated)
+                if "profiles" not in actual and not expected["profiles"]:
+                    updated = updated.rstrip() + "\n\n[profiles]\n"
+                if tomllib.loads(updated) != expected:
+                    raise ValueError(f"delete requires a separate [profiles.{name}] TOML table")
+                with staged_config(config, updated) as draft:
+                    runtime.delete_disposable_state(profile.backend)
+                    os.replace(draft, config)
+                    os.fsync(guard)
+        finally:
+            os.close(lease)
+
+
+@contextmanager
+def locked_lifecycle(config, name):
+    with ExitStack() as cleanup:
+        with locked_config(config) as (config, _):
+            images, profiles = load_profiles(config)
+            if name not in profiles:
+                raise ValueError(f"unknown profile {name!r}")
+            profile = profiles[name]
+            cleanup.enter_context(wmlease.lifecycle_lock(profile.instance))
+        yield images, profile
 
 
 def check_host(images, profiles):
@@ -331,6 +407,44 @@ def audio_percent(value):
     return percent
 
 
+def start_profile(args, images, profile):
+    backend = profile.backend
+    headless = args.headless
+    if headless is None and args.command == "restart":
+        active, _, _ = runtime.systemd_status(backend)
+        if active == "active":
+            headless = (backend.runtime / "wayland").is_dir()
+    if headless is not None:
+        profile = replace(profile, headless=headless)
+    width = profile.width if args.width is None else args.width
+    height = profile.height if args.height is None else args.height
+    if not 1 <= width <= 9999 or not 0 <= height <= 9999:
+        raise ValueError("width and height must be integers up to 9999; height can be 0")
+    height = height or wmworkarea.height()
+    if height is None:
+        raise ValueError(wmworkarea.HEIGHT_HELP)
+    if args.orientation == "portrait":
+        width, height = min(width, height), max(width, height)
+    elif args.orientation == "landscape":
+        width, height = max(width, height), min(width, height)
+    display = None if profile.headless else runtime.wayland_socket()
+    for passed, detail in check_host(images, [replace(profile, width=width, height=height)]):
+        if not passed:
+            raise ValueError(f"preflight failed: {detail}")
+    if args.command == "restart":
+        runtime.stop(backend)
+    adb_key = profile.adb_key
+    if profile.headless and not adb_key:
+        adb_key = runtime.headless_key(backend)
+    try:
+        runtime.start(backend, images, profile.address, width, height,
+                      display, adb_key, wmandroid.MAGISK_INIT, profile.imported_stock,
+                      args.percent)
+    except subprocess.SubprocessError as error:
+        raise RuntimeError(f"{profile.name} failed to start. Run wmctl logs {profile.name}") from error
+    print(f"{profile.name} is ready at {profile.adb_target} ({width}x{height})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "profiles.toml")
@@ -381,10 +495,14 @@ def main():
         create.add_argument("--adb-public-key")
         if command == "add":
             create.add_argument("--testing", action="store_true", help="include the new profile in the testing pool")
+            create.add_argument("--disposable", action="store_true", help="allow deleting this profile and its data")
     rename = commands.add_parser("rename", help="change a profile name and keep its Android data")
     rename.add_argument("profile")
     rename.add_argument("new_name")
     rename.add_argument("--testing-only", action="store_true", help=argparse.SUPPRESS)
+    delete = commands.add_parser("delete", help="delete a stopped, unreserved disposable profile and its data")
+    delete.add_argument("profile")
+    delete.add_argument("--testing-only", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("attach", help="show the native window or open a headless viewer").add_argument("profile")
     volume = commands.add_parser("volume", help="read or set a running profile's Android media volume")
     volume.add_argument("profile")
@@ -427,6 +545,21 @@ def main():
             rename_profile(args.config, args.profile, args.new_name, args.testing_only)
             print(f"{args.profile} renamed to {args.new_name}.")
             return 0
+        if args.command == "delete":
+            if os.getuid() == 0:
+                raise ValueError("run wmctl as your desktop user")
+            delete_profile(args.config, args.profile, args.testing_only)
+            print(f"{args.profile} and its Android data deleted.")
+            return 0
+        if args.command in ("start", "restart", "stop"):
+            if os.getuid() == 0:
+                raise ValueError("run wmctl as your desktop user")
+            with locked_lifecycle(args.config, args.profile) as (images, profile):
+                if args.command == "stop":
+                    runtime.stop(profile.backend)
+                else:
+                    start_profile(args, images, profile)
+            return 0
         images, profiles = load_profiles(args.config)
         name = getattr(args, "profile", None)
         if name is not None and name not in profiles:
@@ -455,6 +588,7 @@ def main():
                 if args.json:
                     states.append({"profile": profile.name, "state": active, "substate": substate,
                                    "instance": profile.instance, "testing": profile.testing,
+                                   "disposable": profile.disposable,
                                    "available": available, "reserved_by": reserved_by,
                                    "adb_target": target, "configured_width": profile.width,
                                    "configured_height": profile.height,
@@ -468,6 +602,8 @@ def main():
                                        "work-area height unavailable"
                                        if active == "inactive" and not reserved_by and not can_size else
                                        f"in use ({reserved_by})" if reserved_by else "in use")
+                    if profile.disposable:
+                        slot += "\tdisposable"
                     print(f"{profile.name}\t{active} ({substate})\t{target}{slot}")
             if args.json:
                 print(json.dumps(states))
@@ -485,44 +621,7 @@ def main():
 
         profile = profiles[name]
         backend = profile.backend
-        if args.command in ("start", "restart"):
-            headless = args.headless
-            if headless is None and args.command == "restart":
-                active, _, _ = runtime.systemd_status(backend)
-                if active == "active":
-                    headless = (backend.runtime / "wayland").is_dir()
-            if headless is not None:
-                profile = replace(profile, headless=headless)
-            width = profile.width if args.width is None else args.width
-            height = profile.height if args.height is None else args.height
-            if not 1 <= width <= 9999 or not 0 <= height <= 9999:
-                raise ValueError("width and height must be integers up to 9999; height can be 0")
-            height = height or wmworkarea.height()
-            if height is None:
-                raise ValueError(wmworkarea.HEIGHT_HELP)
-            if args.orientation == "portrait":
-                width, height = min(width, height), max(width, height)
-            elif args.orientation == "landscape":
-                width, height = max(width, height), min(width, height)
-            display = None if profile.headless else runtime.wayland_socket()
-            for passed, detail in check_host(images, [replace(profile, width=width, height=height)]):
-                if not passed:
-                    raise ValueError(f"preflight failed: {detail}")
-            if args.command == "restart":
-                runtime.stop(backend)
-            adb_key = profile.adb_key
-            if profile.headless and not adb_key:
-                adb_key = runtime.headless_key(backend)
-            try:
-                runtime.start(backend, images, profile.address, width, height,
-                              display, adb_key, wmandroid.MAGISK_INIT, profile.imported_stock,
-                              args.percent)
-            except subprocess.SubprocessError as error:
-                raise RuntimeError(f"{profile.name} failed to start. Run wmctl logs {profile.name}") from error
-            print(f"{profile.name} is ready at {profile.adb_target} ({width}x{height})")
-        elif args.command == "stop":
-            runtime.stop(backend)
-        elif args.command == "logs":
+        if args.command == "logs":
             return subprocess.call([*runtime.sudo_command(), "journalctl", "--no-pager", "-n", "200",
                                     "-u", backend.unit])
         elif args.command == "volume":

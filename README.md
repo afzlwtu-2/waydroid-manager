@@ -81,6 +81,22 @@ desktop user's key and creates a manager key when needed.
 For a windowed profile, `attach` wakes the native Wayland window. Switch a
 running headless profile to a native window with `wmctl restart PROFILE --window`.
 
+## Disposable profiles
+
+Use `--disposable` when a profile should keep its data only for one task.
+Choose your own name and work with its assigned ADB address.
+
+```sh
+wmctl add codex-build-test --disposable --headless
+wmctl start codex-build-test
+wmctl stop codex-build-test
+wmctl delete codex-build-test
+```
+
+`delete` removes the profile and its Android data. It requires the profile
+to be stopped and unreserved. `agent-1`, `agent-2`, and `rok` are persistent
+profiles protected from `delete`. The shared images remain available.
+
 ## ROK profile
 
 `wmctl start rok` opens the imported ROK profile in a native Wayland window.
@@ -145,10 +161,15 @@ Lifecycle tools use noninteractive `sudo`, so the client needs the same
 authorization as an unattended `wmctl start`.
 
 Register `wmctl mcp --testing AGENT_NAME` for shared Android testing.
-`waydroid_claim` reserves and boots the first available profile marked
-`testing = true`, and returns its ADB serial. Use that serial explicitly
-for ADB and Flutter. `waydroid_release` stops the profile and frees it.
-Use `waydroid_profiles` to see each profile's availability and reservation owner.
+For a fresh instance, call `waydroid_add_profile` with a task-specific
+`profile` name and `disposable: true`, then pass that name to
+`waydroid_claim`. Use its returned serial explicitly for ADB and Flutter.
+When the task is complete, call `waydroid_release` and then
+`waydroid_delete_profile` with the same name. Reload an already-running
+MCP connection to discover the new tool.
+
+An unnamed `waydroid_claim` selects an available persistent testing profile.
+`waydroid_profiles` shows availability, reservations, and disposable status.
 Pass `width`, `height` or `orientation` to `waydroid_claim` or to a lifecycle
 start or restart. For example, `{"width": 1080, "height": 1920}` claims a
 free profile as a portrait tablet.

@@ -60,8 +60,11 @@ def server_for(config, allowed_profile, testing_agent):
         "Waydroid Manager",
         lifespan=lifespan,
         instructions=(
-            "For Android testing, claim a headless profile and release it when done. "
-            "Use the returned ADB serial for device targeting."
+            "For a fresh Android instance, call waydroid_add_profile with your own profile name "
+            "and disposable=true. Pass that name to waydroid_claim and use its ADB serial. "
+            "Call waydroid_release when done, then waydroid_delete_profile with the same name "
+            "to remove the disposable instance and its data. Persistent testing profiles can also "
+            "be claimed and released."
             if testing_agent else
             "List managed profiles, then choose a profile for every Android action."
         ),
@@ -119,7 +122,7 @@ def server_for(config, allowed_profile, testing_agent):
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=True)
     async def waydroid_profiles() -> dict[str, list[dict[str, str | int | bool | None]]]:
-        """Show profile availability, reservation owners, runtime state and ADB targets."""
+        """Show profile availability, reservations, disposable status, runtime state and ADB targets."""
         profiles = await get_status(allowed_profile)
         return {"profiles": [profile for profile in profiles if not testing_agent or profile["testing"]]}
 
@@ -129,7 +132,7 @@ def server_for(config, allowed_profile, testing_agent):
                                  width: int | None = None, height: int | None = None,
                                  orientation: Orientation | None = None,
                                  volume: int | None = None) -> dict[str, str | int | bool]:
-            """Reserve and boot a free test profile. Set display options and media volume (0–100, 0 mutes)."""
+            """Reserve and boot a free test profile. Pass the exact name for a disposable profile."""
             nonlocal reservation
             options = launch_options(headless, width, height, orientation, volume)
             async with gate:
@@ -149,6 +152,7 @@ def server_for(config, allowed_profile, testing_agent):
                     name = candidate["profile"]
                     free = candidate["testing"] and candidate["state"] == "inactive" and not candidate["reserved_by"]
                     if (not free or (profile is not None and profile != name)
+                            or (profile is None and candidate["disposable"])
                             or (not candidate["available"] and not height)):
                         continue
                     fd = wmlease.reserve(candidate["instance"], testing_agent)
@@ -171,7 +175,7 @@ def server_for(config, allowed_profile, testing_agent):
 
         @mcp.tool()
         async def waydroid_release() -> str:
-            """Stop and release this client's test profile when testing is complete."""
+            """Stop this client's test profile and release its reservation. Delete disposable profiles explicitly."""
             async with gate:
                 profile = await release(stop_required=True)
                 return f"{profile} released." if profile else "No profile is reserved."
@@ -203,14 +207,16 @@ def server_for(config, allowed_profile, testing_agent):
         @mcp.tool()
         async def waydroid_add_profile(profile: str, width: int = 1280, height: int = 720,
                                        headless: bool = True, address: str | None = None,
-                                       testing: bool = False) -> str:
-            """Create a named profile with its own data and address. Testing clients can claim it by name."""
+                                       testing: bool = False, disposable: bool = False) -> str:
+            """Create a named profile. Set disposable=true to allow deleting its data after release."""
             options = ["--width", str(width), "--height", str(height)]
             options.append("--headless" if headless else "--window")
             if address:
                 options.extend(("--address", address))
             if testing_agent or testing:
                 options.append("--testing")
+            if disposable:
+                options.append("--disposable")
             async with gate:
                 result = await wmctl("add", *options, "--", profile)
             return command_text(result.stdout)
@@ -221,6 +227,14 @@ def server_for(config, allowed_profile, testing_agent):
             options = ("--testing-only",) if testing_agent else ()
             async with gate:
                 result = await wmctl("rename", *options, "--", profile, new_name)
+            return command_text(result.stdout)
+
+        @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
+        async def waydroid_delete_profile(profile: str) -> str:
+            """Permanently delete a stopped, released disposable profile and its Android data."""
+            options = ("--testing-only",) if testing_agent else ()
+            async with gate:
+                result = await wmctl("delete", *options, "--", profile, timeout=130)
             return command_text(result.stdout)
 
     @mcp.tool()

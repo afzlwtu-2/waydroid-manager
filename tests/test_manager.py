@@ -8,11 +8,13 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
 import wmandroid
 import wmlease
+import wmruntime
 import wmworkarea
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,6 +114,64 @@ class ProfileTests(unittest.TestCase):
                     result = run(ROOT / "wmctl", "--config", path, "plan")
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(explanation, result.stderr)
+
+
+class DisposableTests(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(TemporaryDirectory())
+        self.root = Path(temporary)
+        self.config = self.root / "profiles.toml"
+        self.original = (ROOT / "profiles.toml").read_text()
+        self.cli = runpy.run_path(str(ROOT / "wmctl"))
+        self.enterContext(patch("wmlease.lock_path", side_effect=lambda name: self.root / f"{name}.lock"))
+        self.config.write_text(self.original)
+
+    def add_disposable(self):
+        result = run(ROOT / "wmctl", "--config", self.config, "add", "agent-task", "--disposable", "--testing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, profiles = self.cli["load_profiles"](self.config)
+        return profiles["agent-task"]
+
+    def test_delete_drops_only_the_disposable_table_and_passes_its_isolated_state(self):
+        profile = self.add_disposable()
+        self.assertTrue(profile.disposable)
+        self.assertEqual(profile.backend.state.parent.name, "disposable")
+        self.assertNotEqual(profile.backend.state, wmruntime.Instance(profile.instance, os.getuid()).state)
+        self.config.write_text(self.config.read_text() + "\n# retained note\n[extra]\nvalue = 7\n")
+
+        with patch("wmruntime.delete_disposable_state") as remove:
+            self.cli["delete_profile"](self.config, profile.name, testing_only=True)
+
+        remove.assert_called_once_with(profile.backend)
+        result = self.config.read_text()
+        self.assertIn("# retained note\n[extra]\nvalue = 7", result)
+        self.assertEqual(tomllib.loads(result), tomllib.loads(self.original) | {"extra": {"value": 7}})
+
+    def test_delete_refuses_persistent_profiles_and_active_leases(self):
+        profile = self.add_disposable()
+        before = self.config.read_text()
+        with patch("wmruntime.delete_disposable_state") as remove:
+            for name in ("agent-1", "agent-2", "rok"):
+                with self.subTest(profile=name), self.assertRaisesRegex(ValueError, "only disposable"):
+                    self.cli["delete_profile"](self.config, name, testing_only=False)
+            reservation = wmlease.reserve(profile.instance, "other-agent")
+            self.addCleanup(os.close, reservation)
+            with self.assertRaisesRegex(ValueError, "is reserved"):
+                self.cli["delete_profile"](self.config, profile.name, testing_only=True)
+            remove.assert_not_called()
+        self.assertEqual(self.config.read_text(), before)
+
+    def test_delete_preserves_registration_when_lifecycle_or_runtime_is_active(self):
+        profile = self.add_disposable()
+        before = self.config.read_text()
+        with wmlease.lifecycle_lock(profile.instance):
+            with self.assertRaisesRegex(ValueError, "lifecycle operation"):
+                self.cli["delete_profile"](self.config, profile.name, testing_only=True)
+        with patch("wmruntime.delete_disposable_state", side_effect=wmruntime.remove_disposable_state), \
+                patch("wmruntime.systemd_status", return_value=("active", "running", profile.adb_target)):
+            with self.assertRaisesRegex(ValueError, "active runtime"):
+                self.cli["delete_profile"](self.config, profile.name, testing_only=True)
+        self.assertEqual(self.config.read_text(), before)
 
 
 class RootTests(unittest.TestCase):

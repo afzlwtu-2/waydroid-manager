@@ -36,6 +36,10 @@ precedence.
   firewall state, Wayland output, and debugging endpoints. Runtime state and
   test saves stay outside Git. Use unique test saves and explicit device
   targeting.
+- For a fresh instance, call `waydroid_add_profile` with your task's name and
+  `disposable: true`, then claim that name. Release it and call
+  `waydroid_delete_profile` when done. Keep `agent-1`, `agent-2`, and `rok` as
+  persistent profiles.
 - Start with one disposable profile and verify boot, resolution, networking and
   isolated cleanup alongside the personal window. Add the second profile after
   that check. Verify three-way operation, restart, failure cleanup and app state
