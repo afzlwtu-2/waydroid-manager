@@ -2,16 +2,19 @@
 [images]
 directory = "/var/lib/waydroid/images"
 
+[network]
+subnet = "192.168.233.0/24"
+
 [profiles.agent-1]
 instance = "wma"
-address = "192.168.231.10/24"
+address = "192.168.233.11/24"
 width = 480
 height = 0
 testing = true
 
 [profiles.agent-2]
 instance = "wmb"
-address = "192.168.232.10/24"
+address = "192.168.233.12/24"
 width = 1920
 height = 1080
 testing = true

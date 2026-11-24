@@ -1,5 +1,6 @@
 """Run a Waydroid Android image in a profile-owned LXC container."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 import base64
@@ -52,6 +53,7 @@ class Instance:
 
     @property
     def bridge(self):
+        # Used by cleanup for services started before the shared network.
         return f"waydroid-{self.name}"
 
     @property
@@ -81,13 +83,48 @@ class Instance:
     def adb_socket(self):
         return self.runtime / "adb" / "server.sock"
 
-    @property
-    def mac(self):
-        digest = hashlib.sha256(self.unit_base.encode()).hexdigest()[:10]
-        return "02:" + ":".join(digest[pos:pos + 2] for pos in range(0, len(digest), 2))
-
     def lxc_command(self, action, *options):
         return [f"lxc-{action}", "-P", self.lxc, "-n", self.name, *options]
+
+
+@dataclass(frozen=True)
+class Network:
+    subnet: IPv4Network
+    uid: int
+
+    @property
+    def unit_base(self):
+        return f"wmctl-network-{self.uid}-{self.subnet.network_address}"
+
+    @property
+    def unit(self):
+        return self.unit_base + ".service"
+
+    @property
+    def tag(self):
+        return f"Waydroid Manager {self.unit_base}"
+
+    @property
+    def bridge(self):
+        digest = hashlib.sha256(self.unit_base.encode()).hexdigest()[:10]
+        return f"wmbr{digest}"
+
+    @property
+    def firewall(self):
+        return self.bridge
+
+    @property
+    def runtime(self):
+        return Path("/run") / self.unit_base
+
+    @property
+    def members(self):
+        return self.runtime / "members"
+
+
+def guest_mac(ip):
+    # Tie the DHCP identity to the configured address so it survives IP reuse.
+    return "02:00:" + ip.packed.hex(":")
 
 
 def run(*args, timeout=12, **kwargs):
@@ -102,11 +139,12 @@ def output(*args, timeout=12):
     return run(*args, timeout=timeout, capture_output=True).stdout.strip()
 
 
-def overlapping_routes(network, owned_bridge=None):
+def overlapping_routes(network, *owners):
+    bridges = {owner.bridge for owner in owners if bridge_alias(owner) == owner.tag}
     routes = json.loads(output("ip", "-j", "-4", "route", "show", "table", "all"))
     return sorted({route["dst"] for route in routes
                    if route.get("dst") not in (None, "default", "0.0.0.0/0")
-                   and (owned_bridge is None or route.get("dev") != owned_bridge)
+                   and route.get("dev") not in bridges
                    and network.overlaps(IPv4Network(route["dst"], strict=False))})
 
 
@@ -173,7 +211,7 @@ def start(instance, images, address, width, height, display, adb_key, magisk, im
         "KillMode=mixed",
         "TimeoutStartSec=220",
         "TimeoutStopSec=25",
-        f"ExecStopPost={systemd_command([*command, 'cleanup'])}",
+        f"ExecStopPost={systemd_command([*command, 'cleanup', address.network])}",
     )
     run(*sudo_command(), "systemd-run", "--unit", instance.unit, "--description", instance.tag,
         "--service-type=notify", "--collect", "--expand-environment=false",
@@ -388,7 +426,8 @@ def headless_key(instance):
     return public_key
 
 
-def write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key, magisk):
+def write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key, magisk,
+                           network, ip):
     data = instance.state / "data"
     data.mkdir(exist_ok=True)
     account = pwd.getpwuid(instance.uid)
@@ -446,8 +485,8 @@ def write_container_config(instance, rootfs, binderfs, cgroup, width, height, di
         "lxc.uts.name": f"waydroid-{instance.name}",
         "lxc.cgroup.dir": cgroup,
         "lxc.seccomp.profile": WAYDROID_CONFIGS / "waydroid.seccomp",
-        "lxc.net.0.link": instance.bridge,
-        "lxc.net.0.hwaddr": instance.mac,
+        "lxc.net.0.link": network.bridge,
+        "lxc.net.0.hwaddr": guest_mac(ip),
     }
     config = ["# Based on the installed Waydroid LXC templates."]
     for line in stock.splitlines():
@@ -508,66 +547,128 @@ def cleanup_network(instance):
         run("ip", "link", "delete", "dev", instance.bridge)
 
 
-def start_network(instance, address, children):
-    bridge = instance.bridge
-    tap = f"wmtap-{instance.name}"
-    network = address.network
-    host, gateway, dns = (network.network_address + offset for offset in (1, 2, 3))
-
-    # Serialize route validation and bridge creation across simultaneous starts.
+@contextmanager
+def network_lock():
+    # Serialize bridge creation and membership changes across profile services.
     with open("/run/lock/waydroid-manager.lock", "a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
-        overlap = overlapping_routes(network)
+        yield
+
+
+def join_network(instance, network, ip):
+    with network_lock():
+        overlap = overlapping_routes(network.subnet, network)
         if overlap:
-            raise ValueError(f"{network} overlaps host routes: {', '.join(overlap)}")
-        run("ip", "link", "add", "name", bridge, "type", "bridge")
-        try:
-            run("ip", "link", "set", "dev", bridge, "alias", instance.tag)
-        except (OSError, subprocess.SubprocessError, StopRequested):
-            run("ip", "link", "delete", "dev", bridge)
-            raise
-        run("ip", "address", "add", f"{host}/{network.prefixlen}", "dev", bridge)
-        run("ip", "link", "set", "dev", bridge, "up")
+            raise ValueError(f"{network.subnet} overlaps host routes: {', '.join(overlap)}")
+        active, _, _ = systemd_status(network)
+        if active == "activating":
+            run("systemctl", "start", network.unit, timeout=20)
+        elif active != "active":
+            if active != "inactive":
+                run("systemctl", "stop", network.unit, timeout=20)
+            command = [Path(sys.executable).resolve(), Path(__file__).resolve(), "network", str(network.uid)]
+            run("systemd-run", "--unit", network.unit, "--description", network.tag,
+                "--service-type=notify", "--collect", "--expand-environment=false",
+                f"--property=RuntimeDirectory={network.unit_base}",
+                "--property=TimeoutStartSec=12", "--property=TimeoutStopSec=8",
+                f"--property=ExecStopPost={systemd_command([*command, 'cleanup', network.subnet])}",
+                *command, "serve", str(network.subnet), timeout=24)
+        for member in network.members.iterdir():
+            if member.read_text() == str(ip):
+                raise ValueError(f"{ip} is already in use by instance {member.name}")
+        with (network.members / instance.name).open("x") as member:
+            member.write(str(ip))
+        return network_ifindex(network)
+
+
+def leave_network(instance, network):
+    with network_lock():
+        active, _, _ = systemd_status(network)
+        if active == "inactive":
+            return
+        (network.members / instance.name).unlink(missing_ok=True)
+        if not network.members.is_dir() or not any(network.members.iterdir()):
+            run("systemctl", "stop", network.unit, timeout=20)
+
+
+def network_ifindex(network):
+    if bridge_alias(network) != network.tag:
+        raise RuntimeError(f"Waydroid bridge {network.bridge} is unavailable")
+    return (Path("/sys/class/net") / network.bridge / "ifindex").read_text()
+
+
+def start_network(network, children):
+    bridge = network.bridge
+    tap = f"wmt{bridge[4:]}"
+    subnet = network.subnet
+    host, gateway, dns = (subnet.network_address + offset for offset in (1, 2, 3))
+    network.members.mkdir(mode=0o700)
+    hosts = network.runtime / "dhcp-hosts"
+    hosts.write_text("".join(f"{guest_mac(ip)},id:*,{ip},infinite\n" for ip in subnet.hosts() if ip > dns))
+
+    run("ip", "link", "add", "name", bridge, "address", guest_mac(host), "type", "bridge")
+    try:
+        run("ip", "link", "set", "dev", bridge, "alias", network.tag)
+    except (OSError, subprocess.SubprocessError, StopRequested):
+        run("ip", "link", "delete", "dev", bridge)
+        raise
+    run("ip", "address", "add", f"{host}/{subnet.prefixlen}", "dev", bridge)
+    run("ip", "link", "set", "dev", bridge, "up")
 
     # The TAP belongs to the slirp process through its fd. Dropping DHCP requests
-    # to it lets dnsmasq issue only the reservation for this profile's configured IP.
+    # to it lets dnsmasq assign the configured address to each guest.
     with open("/dev/net/tun", "r+b", buffering=0) as tun:
         fcntl.ioctl(tun, 0x400454CA, struct.pack("16sH22x", tap.encode(), 0x0002 | 0x1000 | 0x8000))
         rules = f'''
-create table bridge {instance.firewall} {{
-    comment "{instance.tag}"
+create table bridge {network.firewall} {{
+    comment "{network.tag}"
     chain forward {{
         type filter hook forward priority -300; policy accept;
         oifname "{tap}" udp sport 68 udp dport 67 drop
     }}
 }}
-create table inet {instance.firewall} {{
-    comment "{instance.tag}"
+create table inet {network.firewall} {{
+    comment "{network.tag}"
     chain forward {{
         type filter hook forward priority -10; policy accept;
-        iifname "{bridge}" drop
-        oifname "{bridge}" drop
+        iifname "{bridge}" oifname != "{bridge}" drop
+        oifname "{bridge}" iifname != "{bridge}" drop
     }}
 }}
 '''
         run("nft", "-f", "-", input=rules)
         run("ip", "link", "set", "dev", tap, "master", bridge, "up")
         children.append(subprocess.Popen(
-            ["slirp4netns", "--netns-type=tapfd", f"--cidr={network}",
+            ["slirp4netns", "--netns-type=tapfd", f"--cidr={subnet}",
              "--disable-host-loopback", str(tun.fileno())], pass_fds=(tun.fileno(),),
             user="nobody", group=pwd.getpwnam("nobody").pw_gid, extra_groups=[]))
 
     children.append(subprocess.Popen(
         ["dnsmasq", "--conf-file=/dev/null", "--keep-in-foreground", "--port=0",
          f"--interface={bridge}", "--bind-interfaces", "--dhcp-authoritative",
-         f"--dhcp-range={network.network_address},static,{network.netmask}",
-         f"--dhcp-host={instance.mac},{address.ip},infinite",
+         f"--dhcp-range={subnet.network_address},static,{subnet.netmask}",
+         f"--dhcp-hostsfile={hosts}",
          f"--dhcp-option=3,{gateway}", f"--dhcp-option=6,{dns}", "--leasefile-ro"]))
 
 
-def notify_ready(ip):
+def serve_network(network):
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    children = []
+    try:
+        start_network(network, children)
+        check_children(children)
+        notify_ready(f"Network {network.subnet}")
+        while True:
+            time.sleep(1)
+            check_children(children)
+    except StopRequested:
+        pass
+
+
+def notify_ready(status):
     address = os.environ["NOTIFY_SOCKET"]
-    message = f"READY=1\nSTATUS=ADB {ip}".encode()
+    message = f"READY=1\nSTATUS={status}".encode()
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
         client.sendto(message, "\0" + address[1:] if address.startswith("@") else address)
 
@@ -657,8 +758,10 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
         session_socket = display.stat()
         rootfs = mount_images(instance, images)
         binderfs = mount_binder(instance)
-        write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key, magisk)
-        start_network(instance, address, children)
+        network = Network(address.network, instance.uid)
+        ifindex = join_network(instance, network, address.ip)
+        write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key, magisk,
+                               network, address.ip)
         lxc = subprocess.Popen(instance.lxc_command("start", "-F", "-l", "INFO", "-o", log))
         children.append(lxc)
         wait_for_boot(instance, children, address, width, height)
@@ -681,10 +784,12 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
                 print("Private ADB server did not open its socket.", file=sys.stderr, flush=True)
         print(f"Android ready at {address.ip}:5555 ({width}x{height})", flush=True)
         (instance.runtime / "display-size").write_text(f"{width} {height}\n")
-        notify_ready(address.ip)
+        notify_ready(f"ADB {address.ip}")
         while True:
             time.sleep(1)
             check_children(children)
+            if network_ifindex(network) != ifindex:
+                raise RuntimeError(f"Waydroid bridge {network.bridge} was recreated")
             if not os.path.samestat(session_socket, display.stat()):
                 raise RuntimeError(f"Wayland display closed: {display}")
     except StopRequested:
@@ -717,11 +822,29 @@ def main():
     if os.geteuid() != 0 or len(sys.argv) < 4:
         raise ValueError("expected a privileged Waydroid Manager service")
     name, uid, action, *args = sys.argv[1:]
-    if not re.fullmatch(r"[a-z][a-z0-9]{0,5}", name) or not uid.isdecimal() or int(uid) == 0:
+    if not uid.isdecimal() or int(uid) == 0:
         raise ValueError("invalid instance name or desktop user ID")
+    if name == "network":
+        subnet, = args
+        network = Network(IPv4Network(subnet), int(uid))
+        if network.subnet.prefixlen != 24:
+            raise ValueError("expected an IPv4 /24 network")
+        if action == "cleanup":
+            cleanup_network(network)
+        elif action == "serve" and os.environ.get("RUNTIME_DIRECTORY") == str(network.runtime):
+            serve_network(network)
+        else:
+            raise ValueError("unexpected Waydroid Manager network invocation")
+        return
+    if not re.fullmatch(r"[a-z][a-z0-9]{0,5}", name):
+        raise ValueError("invalid instance name")
     instance = Instance(name, int(uid))
     if action == "cleanup":
-        cleanup_network(instance)
+        if args:
+            subnet, = args
+            leave_network(instance, Network(IPv4Network(subnet), instance.uid))
+        else:
+            cleanup_network(instance)
     elif action == "delete-disposable" and not args:
         remove_disposable_state(Instance(name, int(uid), disposable=True))
     elif action == "import-stock":

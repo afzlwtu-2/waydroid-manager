@@ -21,12 +21,12 @@ and stopping profiles uses `sudo` for the LXC container and network setup.
 
 When Android asks to allow USB debugging, approve the key in that profile's
 window and connect again. You can also connect directly with `adb connect
-192.168.231.10:5555` and target it with `adb -s 192.168.231.10:5555`.
+192.168.233.11:5555` and target it with `adb -s 192.168.233.11:5555`.
 
 | Profile | Android IP | ADB target | Resolution |
 | --- | --- | --- | --- |
-| `agent-1` | `192.168.231.10` | `192.168.231.10:5555` | 480 × desktop work area |
-| `agent-2` | `192.168.232.10` | `192.168.232.10:5555` | 1920 × 1080 |
+| `agent-1` | `192.168.233.11` | `192.168.233.11:5555` | 480 × desktop work area |
+| `agent-2` | `192.168.233.12` | `192.168.233.12:5555` | 1920 × 1080 |
 | `rok` | `192.168.233.10` | `192.168.233.10:5555` | 1280 × 720 |
 
 Profiles start headless by default. For `agent-1`, `height = 0` uses the
@@ -80,8 +80,9 @@ wmctl shell build-test su -c id
 wmctl attach build-test
 ```
 
-`add` picks an unused private subnet. Pass `--address 192.168.238.20/24`
-to choose one explicitly. Use `start PROFILE --headless` or `--window`
+`add` picks an unused guest address on the configured shared subnet. Pass
+`--address 192.168.233.20/24` to choose one explicitly. Use
+`start PROFILE --headless` or `--window`
 to override the configured display mode for one launch.
 Use `--width` and `--height` on `start` or `restart` to set the Android
 display size for that boot. Use `--orientation portrait` or
@@ -150,10 +151,17 @@ its stream using host VA-API.
 ## Configuration
 
 Edit [profiles.toml](profiles.toml) or pass `--config /path/to/profiles.toml`
-before the command. Set `instance` to a unique short identifier and choose a
-private IPv4 /24 per profile. The guest address can use host numbers 4 through
-254. The bridge uses .1 and the userspace network uses .2 and .3 for its gateway
-and DNS. `./wmctl plan` shows the resulting addresses, resolution and paths.
+before the command. Set `network.subnet` to a private IPv4 /24 and give each
+profile a unique `instance` identifier and guest address on that subnet.
+Active managed profiles on the subnet share a bridge and can reach each other
+directly by IP. Guest addresses use host numbers .4 through .254. The bridge
+uses .1 and the userspace network uses .2 and .3 for its gateway and DNS.
+`./wmctl plan` shows the addresses, resolution and paths.
+
+To migrate an older config, add `[network]` with `subnet = "192.168.233.0/24"`
+and update the profile addresses to unique IPs in that subnet. Restart the
+running managed profiles to apply the change. If a running profile already uses
+the chosen subnet, restart that profile first to release its old bridge.
 Persistent data and overlays live under `/var/lib/waydroid-manager/<uid>/<instance>/`.
 
 For unattended ADB, set `adb_public_key = "~/.android/adbkey.pub"` in that

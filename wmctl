@@ -54,6 +54,10 @@ class Profile:
         return f"{self.address.ip}:5555"
 
     @property
+    def network(self):
+        return runtime.Network(self.address.network, os.getuid())
+
+    @property
     def display_height(self):
         return self.height or wmworkarea.height()
 
@@ -66,7 +70,7 @@ class Profile:
             "system_work_dir": str(backend.runtime),
             "android_data_dir": str(backend.state / "data"),
             "writable_overlay_dir": str(backend.state / "overlay"),
-            "bridge": backend.bridge,
+            "bridge": self.network.bridge,
             "address": str(self.address),
             "host_address": str(self.address.network.network_address + 1),
             "gateway": str(self.address.network.network_address + 2),
@@ -83,6 +87,21 @@ class Profile:
         }
 
 
+def configured_subnet(config):
+    network = config.get("network", {})
+    if not isinstance(network, dict):
+        raise ValueError("network must be a TOML table")
+    value = network.get("subnet")
+    if value is None:
+        return None
+    subnet = IPv4Network(value)
+    if subnet.prefixlen != 24 or not any(subnet.subnet_of(network) for network in PRIVATE_NETWORKS):
+        raise ValueError("network.subnet must be a private IPv4 /24")
+    if subnet == STOCK_NETWORK:
+        raise ValueError(f"network.subnet overlaps the stock Waydroid subnet {STOCK_NETWORK}")
+    return subnet
+
+
 def load_profiles(path):
     with path.open("rb") as handle:
         config = tomllib.load(handle)
@@ -94,7 +113,8 @@ def load_profiles(path):
         raise ValueError("profiles must be a TOML table")
     profiles = {}
     instances = set()
-    networks = [STOCK_NETWORK]
+    subnet = configured_subnet(config)
+    addresses = set()
     for name, entry in entries.items():
         imported = entry.get("imported_stock", False)
         headless = entry.get("headless", True)
@@ -118,8 +138,12 @@ def load_profiles(path):
                 or not any(address.network.subnet_of(network) for network in PRIVATE_NETWORKS)
                 or not 4 <= int(address.ip) - int(address.network.network_address) <= 254):
             raise ValueError(f"{name}: use a private IPv4 /24 address between .4 and .254")
-        if any(address.network.overlaps(network) for network in networks):
-            raise ValueError(f"{name}: {address.network} overlaps a configured or stock Waydroid subnet")
+        if address.network == STOCK_NETWORK:
+            raise ValueError(f"{name}: {address.network} overlaps the stock Waydroid subnet")
+        if subnet is not None and address.network != subnet:
+            raise ValueError(f"{name}: address must be on {subnet}")
+        if address.ip in addresses:
+            raise ValueError(f"{name}: duplicate address {address.ip}")
         width, height = entry["width"], entry["height"]
         if (type(width) is not int or type(height) is not int
                 or not 1 <= width <= 9999 or not 0 <= height <= 9999):
@@ -130,7 +154,7 @@ def load_profiles(path):
         profiles[name] = Profile(name, instance, address, width, height, key, headless, imported, testing,
                                  disposable)
         instances.add(instance)
-        networks.append(address.network)
+        addresses.add(address.ip)
     return images, profiles
 
 
@@ -160,6 +184,26 @@ def staged_config(config, text):
             draft.unlink(missing_ok=True)
 
 
+def allocate_address(subnet, profiles):
+    taken_subnets = {profile.address.network for profile in profiles.values()}
+    if subnet is None and len(taken_subnets) == 1:
+        subnet, = taken_subnets
+    if subnet is not None:
+        taken = {profile.address.ip for profile in profiles.values()}
+        for host in range(4, 255):
+            ip = subnet.network_address + host
+            if ip not in taken:
+                return f"{ip}/{subnet.prefixlen}"
+        raise ValueError(f"no available guest address on {subnet}")
+
+    for suffix in range(231, 255):
+        candidate = IPv4Interface(f"192.168.{suffix}.10/24")
+        if (candidate.network != STOCK_NETWORK and candidate.network not in taken_subnets
+                and not runtime.overlapping_routes(candidate.network)):
+            return str(candidate)
+    raise ValueError("no available automatic subnet; specify --address")
+
+
 def new_profile(config, args, import_stock=False):
     with locked_config(config) as (config, guard):
         text = config.read_text()
@@ -184,14 +228,7 @@ def new_profile(config, args, import_stock=False):
             instance = args.instance or "wm" + hashlib.sha256(args.profile.encode()).hexdigest()[:4]
         address = args.address
         if address is None:
-            taken = {profile.address.network for profile in profiles.values()} | {STOCK_NETWORK}
-            for suffix in range(231, 255):
-                candidate = IPv4Interface(f"192.168.{suffix}.10/24")
-                if candidate.network not in taken and not runtime.overlapping_routes(candidate.network):
-                    address = str(candidate)
-                    break
-            else:
-                raise ValueError("no available automatic subnet; specify --address")
+            address = allocate_address(configured_subnet(tomllib.loads(text)), profiles)
         values = {"instance": instance, "address": address, "width": args.width,
                   "height": args.height, "headless": args.headless,
                   "imported_stock": import_stock, "testing": getattr(args, "testing", False)}
@@ -204,7 +241,7 @@ def new_profile(config, args, import_stock=False):
         with staged_config(config, text.rstrip() + "\n" + entry) as draft:
             _, updated = load_profiles(draft)
             profile = updated[args.profile]
-            occupied = runtime.overlapping_routes(profile.address.network)
+            occupied = runtime.overlapping_routes(profile.address.network, profile.network)
             if occupied:
                 raise ValueError(f"{profile.address.network} overlaps host routes: {', '.join(occupied)}")
             if import_stock:
@@ -346,8 +383,7 @@ def check_host(images, profiles):
             checks.append((height is not None and height <= 9999,
                            f"{profile.name} work-area height {height or '(unavailable)'}"))
         backend = profile.backend
-        owned = backend.bridge if runtime.bridge_alias(backend) == backend.tag else None
-        occupied = runtime.overlapping_routes(profile.address.network, owned)
+        occupied = runtime.overlapping_routes(profile.address.network, profile.network, backend)
         detail = f" overlaps {', '.join(occupied)}" if occupied else " is available"
         checks.append((not occupied, f"{profile.name} subnet {profile.address.network}{detail}"))
         if profile.adb_key:

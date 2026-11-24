@@ -1,5 +1,6 @@
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import io
+from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import wmandroid
 import wmlease
@@ -31,13 +32,14 @@ class ProfileTests(unittest.TestCase):
         profiles = {row["profile"]: row for row in json.loads(result.stdout)}
         first, second = profiles["agent-1"], profiles["agent-2"]
         self.assertEqual(first["base_images"], second["base_images"])
-        for key in ("system_work_dir", "android_data_dir", "writable_overlay_dir", "bridge", "adb_target",
+        self.assertEqual(first["bridge"], second["bridge"])
+        for key in ("system_work_dir", "android_data_dir", "writable_overlay_dir", "adb_target",
                     "android_display"):
             self.assertNotEqual(first[key], second[key])
         self.assertEqual(first["android_data_dir"],
                          f"/var/lib/waydroid-manager/{os.getuid()}/wma/data")
-        self.assertEqual(first["adb_target"], "192.168.231.10:5555")
-        self.assertEqual(first["gateway"], "192.168.231.2")
+        self.assertEqual(first["adb_target"], "192.168.233.11:5555")
+        self.assertEqual(first["gateway"], "192.168.233.2")
         self.assertEqual(first["configured_height"], 0)
         self.assertEqual(first["android_display"]["persist.waydroid.height"], 1048)
         self.assertTrue(first["headless"])
@@ -60,13 +62,13 @@ class ProfileTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "profile creation is a desktop-user command")
     def test_add_headless_profile_skips_occupied_routes_and_keeps_original_config(self):
-        fixture = (ROOT / "profiles.toml").read_text().split("[profiles.rok]", 1)[0].rstrip()
+        fixture = '[images]\ndirectory = "/var/lib/waydroid/images"\n'
         with TemporaryDirectory() as temporary:
             directory = Path(temporary)
             config = directory / "profiles.toml"
-            config.write_text(fixture + "\n")
+            config.write_text(fixture)
             ip = directory / "ip"
-            ip.write_text("#!/bin/sh\nprintf '%s\\n' '[{\"dst\": \"192.168.233.0/24\"}]'\n")
+            ip.write_text("#!/bin/sh\nprintf '%s\\n' '[{\"dst\": \"192.168.231.0/24\"}]'\n")
             ip.chmod(0o755)
             env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}")
             addition = run(ROOT / "wmctl", "--config", config, "create", "batch", "--testing", env=env)
@@ -74,7 +76,7 @@ class ProfileTests(unittest.TestCase):
             self.assertTrue(config.read_text().startswith(fixture))
             plan = run(ROOT / "wmctl", "--config", config, "plan", "batch")
             added, = json.loads(plan.stdout)
-            self.assertEqual(added["adb_target"], "192.168.234.10:5555")
+            self.assertEqual(added["adb_target"], "192.168.232.10:5555")
             self.assertTrue(added["headless"])
             self.assertTrue(added["testing"])
 
@@ -96,12 +98,13 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile["instance"], "wmhome")
             self.assertEqual(profile["adb_target"], "192.168.233.10:5555")
 
-    def test_rejects_duplicate_and_stock_networks_and_reserved_name(self):
+    def test_rejects_invalid_shared_network_addresses_and_reserved_name(self):
         config = (ROOT / "profiles.toml").read_text().split("[profiles.rok]", 1)[0]
         invalid = [
-            ("192.168.232.10", "192.168.231.20", "overlaps"),
-            ("192.168.232.10", "192.168.240.20", "overlaps"),
-            ("192.168.232.10", "192.168.232.3", "between .4 and .254"),
+            ("192.168.233.12", "192.168.233.11", "duplicate address"),
+            ("192.168.233.12", "192.168.240.20", "overlaps"),
+            ("192.168.233.12", "192.168.232.20", "must be on 192.168.233.0/24"),
+            ("192.168.233.12", "192.168.233.3", "between .4 and .254"),
             ('"wmb"', '"wma"', "duplicate"),
             ("profiles.agent-2", "profiles.default", "reserved"),
             ("height = 1080", "height = true", "must be integers"),
@@ -114,6 +117,36 @@ class ProfileTests(unittest.TestCase):
                     result = run(ROOT / "wmctl", "--config", path, "plan")
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(explanation, result.stderr)
+
+
+class NetworkTests(unittest.TestCase):
+    def test_duplicate_ip_and_partial_stop_leave_the_other_member_in_place(self):
+        uid = os.getuid()
+        first = wmruntime.Instance("wma", uid)
+        second = wmruntime.Instance("wmb", uid)
+        network = wmruntime.Network(IPv4Network("192.168.233.0/24"), uid)
+        ip = IPv4Address("192.168.233.11")
+        with TemporaryDirectory() as directory, \
+                patch.object(wmruntime.Network, "runtime", new_callable=PropertyMock,
+                             return_value=Path(directory)), \
+                patch("wmruntime.network_lock", side_effect=nullcontext), \
+                patch("wmruntime.overlapping_routes", return_value=[]), \
+                patch("wmruntime.systemd_status", return_value=("active", "running", None)), \
+                patch("wmruntime.network_ifindex", return_value="4"), \
+                patch("wmruntime.run") as run_command:
+            network.members.mkdir()
+            wmruntime.join_network(first, network, ip)
+            with self.assertRaisesRegex(ValueError, "already in use by instance wma"):
+                wmruntime.join_network(second, network, ip)
+            wmruntime.leave_network(second, network)
+            run_command.assert_not_called()
+            self.assertEqual((network.members / first.name).read_text(), str(ip))
+
+            wmruntime.join_network(second, network, ip + 1)
+            wmruntime.leave_network(first, network)
+            run_command.assert_not_called()
+            wmruntime.leave_network(second, network)
+            run_command.assert_called_once_with("systemctl", "stop", network.unit, timeout=20)
 
 
 class DisposableTests(unittest.TestCase):
@@ -135,6 +168,9 @@ class DisposableTests(unittest.TestCase):
     def test_delete_drops_only_the_disposable_table_and_passes_its_isolated_state(self):
         profile = self.add_disposable()
         self.assertTrue(profile.disposable)
+        self.assertEqual(str(profile.address.network), "192.168.233.0/24")
+        original_addresses = {entry["address"] for entry in tomllib.loads(self.original)["profiles"].values()}
+        self.assertNotIn(str(profile.address), original_addresses)
         self.assertEqual(profile.backend.state.parent.name, "disposable")
         self.assertNotEqual(profile.backend.state, wmruntime.Instance(profile.instance, os.getuid()).state)
         self.config.write_text(self.config.read_text() + "\n# retained note\n[extra]\nvalue = 7\n")
