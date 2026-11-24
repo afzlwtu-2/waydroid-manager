@@ -217,7 +217,7 @@ def check_host(images, profiles):
     return checks
 
 
-def install_agent_guard():
+def install_agent_guard(system):
     local_bin = Path.home() / ".local/bin"
     local_bin.mkdir(parents=True, exist_ok=True)
     links = {
@@ -231,6 +231,9 @@ def install_agent_guard():
         if not path.is_symlink():
             path.symlink_to(target)
     print(f"Agent commands installed in {local_bin}")
+    if system:
+        runtime.install_system_agent_guard()
+        print("The system PATH guard is installed in /usr/local/bin")
 
 
 def adb_environment(instance):
@@ -277,8 +280,10 @@ def main():
         create.add_argument("--headless", action="store_true")
         create.add_argument("--adb-public-key")
     commands.add_parser("attach", help="open an interactive Android viewer").add_argument("profile")
-    commands.add_parser("install-agent-guard",
-                        help="install desktop-user commands that direct agents to wmctl")
+    guard = commands.add_parser("install-agent-guard",
+                                help="install commands that direct agents to wmctl")
+    guard.add_argument("--system", action="store_true",
+                       help="also intercept the stock command on sudo's PATH")
     shell = commands.add_parser("shell", help="connect and open the profile's Android shell")
     shell.add_argument("profile")
     shell.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -292,7 +297,7 @@ def main():
         if args.command == "install-agent-guard":
             if os.getuid() == 0:
                 raise ValueError("run wmctl as your desktop user")
-            install_agent_guard()
+            install_agent_guard(args.system)
             return 0
         if args.command in ("add", "import-stock"):
             if os.getuid() == 0:
@@ -343,8 +348,13 @@ def main():
         profile = profiles[name]
         backend = profile.backend
         if args.command in ("start", "restart"):
-            if args.headless is not None:
-                profile = replace(profile, headless=args.headless)
+            headless = args.headless
+            if headless is None and args.command == "restart":
+                active, _, _ = runtime.systemd_status(backend)
+                if active == "active":
+                    headless = (backend.runtime / "wayland").is_dir()
+            if headless is not None:
+                profile = replace(profile, headless=headless)
             display = None if profile.headless else runtime.wayland_socket()
             for passed, detail in check_host(images, [profile]):
                 if not passed:

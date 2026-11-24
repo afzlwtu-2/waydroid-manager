@@ -17,6 +17,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -173,6 +174,27 @@ def stop(instance):
     active, _, _ = systemd_status(instance)
     if active != "inactive":
         run(*sudo_command(), "systemctl", "stop", instance.unit, timeout=40)
+
+
+def install_system_agent_guard():
+    worker = Path(__file__).resolve()
+    run(*sudo_command(), Path(sys.executable).resolve(), worker, "install-system-agent-guard")
+
+
+def copy_system_agent_guard():
+    target = Path("/usr/local/bin/waydroid")
+    script = Path(__file__).resolve().with_name("waydroid-agent").read_bytes()
+    with tempfile.NamedTemporaryFile(dir=target.parent) as draft:
+        draft.write(script)
+        draft.flush()
+        os.fchmod(draft.fileno(), 0o755)
+        try:
+            os.link(draft.name, target)
+        except FileExistsError:
+            existing = target.lstat()
+            if not (stat.S_ISREG(existing.st_mode) and existing.st_uid == 0
+                    and existing.st_mode & 0o777 == 0o755 and target.read_bytes() == script):
+                raise ValueError(f"refusing to replace an existing command: {target}")
 
 
 def import_stock(instance, images):
@@ -636,6 +658,9 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
 
 def main():
     # Entry points are started as transient system services by wmctl.
+    if os.geteuid() == 0 and sys.argv[1:] == ["install-system-agent-guard"]:
+        copy_system_agent_guard()
+        return
     if os.geteuid() != 0 or len(sys.argv) < 4:
         raise ValueError("expected a privileged Waydroid Manager service")
     name, uid, action, *args = sys.argv[1:]

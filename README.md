@@ -31,6 +31,8 @@ window and connect again. You can also connect directly with `adb connect
 
 Start `agent-b` the same way while `agent-a` is running. Use `./wmctl restart
 agent-a` to apply configuration changes and keep the profile's Android data.
+A running profile restarts in its current display mode unless you specify
+`--headless` or `--window`.
 Use `./wmctl logs agent-a` to see its boot logs or diagnose a failed launch.
 
 ## Create and attach to a headless profile
@@ -62,6 +64,8 @@ available for rollback.
 
 `wmctl install-agent-guard` adds user-level `wmctl` and `waydroid` commands
 in `~/.local/bin`. The `waydroid` command directs agents to the manager.
+Use `wmctl install-agent-guard --system` to cover the legacy command on
+`sudo`'s PATH as well.
 The original package command is available at `/usr/bin/waydroid`.
 
 ## Root, input and graphics
@@ -119,8 +123,10 @@ Example client configuration for an agent assigned to one instance.
 ```
 
 Leave out `--profile` to expose all profiles and profile creation in the
-selected configuration. The server offers discovery and lifecycle controls, Android shell
-commands, PNG screenshots and APK installation. Use `android_shell` with
+selected configuration. Use `waydroid_profile_action` with `start`, `stop`,
+or `restart`. Set `headless: true` to select headless mode for a start or
+restart. The server also offers Android shell commands, PNG screenshots
+and APK installation. Use `android_shell` with
 `input` or `am` to interact with Android apps. Set `adb_public_key` for
 unattended access and set the client's tool timeout to at least 305 seconds
 for cold boots.
