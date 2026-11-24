@@ -389,8 +389,9 @@ def write_container_config(instance, rootfs, binderfs, cgroup, width, height, di
         props["gralloc.gbm.device"] = render
         if (rootfs / f"vendor/lib64/hw/vulkan.{vulkan_driver}.so").is_file():
             props["ro.hardware.vulkan"] = vulkan_driver
-            props["debug.hwui.renderer"] = "skiavk"
             intel_video = vulkan_driver == "intel"
+            # Intel Vulkan device creation can abort Android's launcher in HWUI.
+            props["debug.hwui.renderer"] = "skiagl" if intel_video else "skiavk"
             print(f"Android Vulkan driver {vulkan_driver} on {render}", flush=True)
     pulse = Path("/run/user") / str(instance.uid) / "pulse/native"
     if pulse.is_socket():

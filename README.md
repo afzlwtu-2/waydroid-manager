@@ -107,10 +107,12 @@ authenticated Android ADB shell. Startup disables Android keyboard and
 voice-input services. Physical keyboard input still works.
 
 The manager passes the host GPU render node through to Android and selects
-the matching Vulkan driver in the vendor image. On Intel it enables the
-available ANV Vulkan Video extensions. Android apps using MediaCodec depend
-on the codecs supplied by the image. The installed image exposes software
-encoders, and the attached viewer can decode its stream using host VA-API.
+the matching Vulkan driver in the vendor image. On Intel, Android's UI uses
+Skia OpenGL to avoid a Vulkan initialization crash in the launcher. Apps can
+still use the Intel Vulkan driver and the available ANV Vulkan Video extensions.
+Android apps using MediaCodec depend on the codecs supplied by the image. The
+installed image exposes software encoders, and the attached viewer can decode
+its stream using host VA-API.
 
 ## Configuration
 
