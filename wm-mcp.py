@@ -5,8 +5,11 @@
 """Local MCP tools for managing and using Waydroid Manager profiles."""
 
 import argparse
+from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 from typing import Literal
 
@@ -15,6 +18,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver import Image
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+import wmlease
 
 WMCTL = Path(__file__).resolve().with_name("wmctl")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -27,16 +31,35 @@ def command_text(output):
     return text.strip()
 
 
-def server_for(config, allowed_profile):
+def server_for(config, allowed_profile, testing_agent):
+    gate = anyio.Lock()
+    reservation = None
+
+    @asynccontextmanager
+    async def lifespan(_server):
+        try:
+            yield
+        finally:
+            with anyio.CancelScope(shield=True):
+                async with gate:
+                    await release(stop_required=False)
+
     mcp = MCPServer(
         "Waydroid Manager",
-        instructions="List managed profiles, then choose a profile for every Android action. "
-                     "Use android_shell with Android's input or am commands to interact with apps.",
+        lifespan=lifespan,
+        instructions=(
+            "For Android testing, claim a headless profile and release it when done. "
+            "Use the returned ADB serial for device targeting."
+            if testing_agent else
+            "List managed profiles, then choose a profile for every Android action."
+        ),
     )
 
     def check_profile(profile):
         if allowed_profile is not None and profile != allowed_profile:
             raise ToolError(f"This server exposes only {allowed_profile!r}.")
+        if testing_agent and (reservation is None or profile != reservation[0]):
+            raise ToolError("Claim a test profile first and use the profile returned by waydroid_claim.")
 
     async def wmctl(*args, timeout=45, check=True):
         command = [WMCTL, "--config", config, *args]
@@ -52,8 +75,26 @@ def server_for(config, allowed_profile):
             raise ToolError(message or f"wmctl {args[0]} exited with code {result.returncode}")
         return result
 
+    async def get_status(profile=None):
+        selected = (profile,) if profile else ()
+        result = await wmctl("status", "--json", *selected, timeout=15)
+        return json.loads(result.stdout)
+
+    async def release(*, stop_required):
+        nonlocal reservation
+        if reservation is None:
+            return None
+        profile, fd = reservation
+        try:
+            await wmctl("stop", profile, timeout=50, check=stop_required)
+        except ToolError:
+            if stop_required:
+                raise
+        os.close(fd)
+        reservation = None
+        return profile
+
     async def adb(profile, *args, timeout=45):
-        check_profile(profile)
         state = await wmctl("adb", profile, "get-state", timeout=10, check=False)
         if state.returncode or state.stdout.strip() != b"device":
             connection = await wmctl("adb", profile, timeout=15)
@@ -65,31 +106,71 @@ def server_for(config, allowed_profile):
         return await wmctl("adb", profile, *args, timeout=timeout)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=True)
-    async def waydroid_profiles() -> dict[str, list[dict[str, str | int | bool]]]:
-        """List available managed profiles, runtime state, configured resolution and ADB targets."""
-        profiles = (allowed_profile,) if allowed_profile else ()
-        result = await wmctl("status", "--json", *profiles, timeout=15)
-        return {"profiles": json.loads(result.stdout)}
+    async def waydroid_profiles() -> dict[str, list[dict[str, str | int | bool | None]]]:
+        """Show profile availability, reservation owners, runtime state and ADB targets."""
+        profiles = await get_status(allowed_profile)
+        return {"profiles": [profile for profile in profiles if not testing_agent or profile["testing"]]}
+
+    if testing_agent:
+        @mcp.tool(structured_output=True)
+        async def waydroid_claim(profile: str | None = None, headless: bool = True) -> dict[str, str | int | bool]:
+            """Reserve and boot the first free test profile. Specify a profile for a particular display."""
+            nonlocal reservation
+            async with gate:
+                if reservation is not None:
+                    if profile not in (None, reservation[0]):
+                        raise ToolError(f"Release {reservation[0]} before claiming another profile.")
+                    status, = await get_status(reservation[0])
+                    if status["state"] == "inactive":
+                        await wmctl("start", reservation[0], "--headless" if headless else "--window", timeout=255)
+                        status, = await get_status(reservation[0])
+                    return {key: status[key] for key in ("profile", "adb_target", "width", "height", "headless")}
+                for candidate in await get_status():
+                    name = candidate["profile"]
+                    if not candidate["available"] or (profile is not None and profile != name):
+                        continue
+                    fd = wmlease.reserve(candidate["instance"], testing_agent)
+                    if fd is None:
+                        continue
+                    try:
+                        current, = await get_status(name)
+                        if current["state"] != "inactive":
+                            continue
+                        await wmctl("start", name, "--headless" if headless else "--window", timeout=255)
+                        reservation = name, fd
+                        current, = await get_status(name)
+                        return {key: current[key] for key in ("profile", "adb_target", "width", "height", "headless")}
+                    finally:
+                        if reservation is None:
+                            os.close(fd)
+                raise ToolError("No requested test profile is available. Use waydroid_profiles to check availability.")
+
+        @mcp.tool()
+        async def waydroid_release() -> str:
+            """Stop and release this client's test profile when testing is complete."""
+            async with gate:
+                profile = await release(stop_required=True)
+                return f"{profile} released." if profile else "No profile is reserved."
 
     @mcp.tool()
     async def waydroid_profile_action(profile: str, action: Literal["start", "stop", "restart"],
                                       headless: bool | None = None) -> str:
         """Start, stop or restart a named profile. Starting waits for Android and its ADB port."""
-        check_profile(profile)
-        options = ()
-        if headless is not None and action != "stop":
-            options = ("--headless" if headless else "--window",)
-        result = await wmctl(action, profile, *options, timeout=305)
+        async with gate:
+            check_profile(profile)
+            options = ()
+            if headless is not None and action != "stop":
+                options = ("--headless" if headless else "--window",)
+            result = await wmctl(action, profile, *options, timeout=305)
         return command_text(result.stdout) or f"{profile} stopped."
 
-    if allowed_profile is None:
+    if allowed_profile is None and not testing_agent:
         @mcp.tool()
         async def waydroid_add_profile(profile: str, width: int = 1280, height: int = 720,
                                        headless: bool = True, address: str | None = None) -> str:
             """Register a new managed profile and allocate a private address."""
             options = ["--width", str(width), "--height", str(height)]
-            if headless:
-                options.append("--headless")
+            options.append("--headless" if headless else "--window")
             if address:
                 options.extend(("--address", address))
             result = await wmctl("add", profile, *options)
@@ -98,13 +179,17 @@ def server_for(config, allowed_profile):
     @mcp.tool()
     async def android_shell(profile: str, command: str) -> str:
         """Run an Android shell command in a managed profile, for example input tap 250 400."""
-        result = await adb(profile, "shell", "-T", command)
+        async with gate:
+            check_profile(profile)
+            result = await adb(profile, "shell", "-T", command)
         return command_text(result.stdout or result.stderr)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def android_screenshot(profile: str) -> Image:
         """Capture the selected Android display as a PNG image."""
-        result = await adb(profile, "exec-out", "screencap", "-p")
+        async with gate:
+            check_profile(profile)
+            result = await adb(profile, "exec-out", "screencap", "-p")
         if not result.stdout.startswith(PNG_SIGNATURE):
             raise ToolError("Android did not return a PNG screenshot.")
         return Image(data=result.stdout, format="png")
@@ -112,11 +197,12 @@ def server_for(config, allowed_profile):
     @mcp.tool()
     async def android_install_apk(profile: str, apk_path: str) -> str:
         """Install or update an APK from an absolute local path in the selected profile."""
-        check_profile(profile)
-        apk = Path(apk_path)
-        if not apk.is_absolute() or apk.suffix.lower() != ".apk" or not apk.is_file():
-            raise ToolError("apk_path must be an absolute path to an existing .apk file")
-        result = await adb(profile, "install", "-r", str(apk), timeout=120)
+        async with gate:
+            check_profile(profile)
+            apk = Path(apk_path)
+            if not apk.is_absolute() or apk.suffix.lower() != ".apk" or not apk.is_file():
+                raise ToolError("apk_path must be an absolute path to an existing .apk file")
+            result = await adb(profile, "install", "-r", str(apk), timeout=120)
         return command_text(result.stdout or result.stderr)
 
     return mcp
@@ -125,9 +211,13 @@ def server_for(config, allowed_profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="manager TOML file")
-    parser.add_argument("--profile", help="expose only this profile to the client")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--profile", help="expose only this profile to the client")
+    scope.add_argument("--testing", metavar="AGENT", help="reserve profiles from the testing pool")
     args = parser.parse_args()
-    server_for(args.config, args.profile).run(transport="stdio")
+    if args.testing and not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", args.testing):
+        parser.error("--testing requires a short agent name")
+    server_for(args.config, args.profile, args.testing).run(transport="stdio")
 
 
 if __name__ == "__main__":

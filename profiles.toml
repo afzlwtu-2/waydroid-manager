@@ -2,23 +2,24 @@
 [images]
 directory = "/var/lib/waydroid/images"
 
-[profiles.agent-a]
+[profiles.agent-1]
 instance = "wma"
 address = "192.168.231.10/24"
-width = 1280
-height = 720
+width = 480
+height = 0
+testing = true
 
-[profiles.agent-b]
+[profiles.agent-2]
 instance = "wmb"
 address = "192.168.232.10/24"
 width = 1920
 height = 1080
+testing = true
 
 [profiles.personal]
 instance = "wmhome"
 address = "192.168.233.10/24"
 width = 1280
 height = 720
-headless = false
 imported_stock = true
 adb_public_key = "~/.android/adbkey.pub"

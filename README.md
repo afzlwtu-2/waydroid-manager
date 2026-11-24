@@ -12,11 +12,11 @@ and stopping profiles uses `sudo` for the LXC container and network setup.
 
 ```sh
 ./wmctl doctor
-./wmctl start agent-a
+./wmctl start agent-1
 ./wmctl status
-./wmctl adb agent-a
-./wmctl adb agent-a shell wm size
-./wmctl stop agent-a
+./wmctl adb agent-1
+./wmctl adb agent-1 shell wm size
+./wmctl stop agent-1
 ```
 
 When Android asks to allow USB debugging, approve the key in that profile's
@@ -25,15 +25,19 @@ window and connect again. You can also connect directly with `adb connect
 
 | Profile | Android IP | ADB target | Resolution |
 | --- | --- | --- | --- |
-| `agent-a` | `192.168.231.10` | `192.168.231.10:5555` | 1280 × 720 |
-| `agent-b` | `192.168.232.10` | `192.168.232.10:5555` | 1920 × 1080 |
+| `agent-1` | `192.168.231.10` | `192.168.231.10:5555` | 480 × 854 |
+| `agent-2` | `192.168.232.10` | `192.168.232.10:5555` | 1920 × 1080 |
 | `personal` | `192.168.233.10` | `192.168.233.10:5555` | 1280 × 720 |
 
-Start `agent-b` the same way while `agent-a` is running. Use `./wmctl restart
-agent-a` to apply configuration changes and keep the profile's Android data.
+Profiles start headless by default. `agent-1` uses `height = 0` to calculate
+an even 9:16 portrait height from its width. Use `wmctl status` to see whether
+a testing profile is available or reserved.
+
+Start `agent-2` the same way while `agent-1` is running. Use `./wmctl restart
+agent-1` to apply configuration changes and keep the profile's Android data.
 A running profile restarts in its current display mode unless you specify
 `--headless` or `--window`.
-Use `./wmctl logs agent-a` to see its boot logs or diagnose a failed launch.
+Use `./wmctl logs agent-1` to see its boot logs or diagnose a failed launch.
 
 ## Create and attach to a headless profile
 
@@ -109,6 +113,12 @@ it with the same Wayland environment and `PATH` as your desktop session.
 Lifecycle tools use noninteractive `sudo`, so the client needs the same
 authorization as an unattended `wmctl start`.
 
+Register `wmctl mcp --testing AGENT_NAME` for shared Android testing.
+`waydroid_claim` reserves and boots the first available profile marked
+`testing = true`, and returns its ADB serial. Use that serial explicitly
+for ADB and Flutter. `waydroid_release` stops the profile and frees it.
+Use `waydroid_profiles` to see each profile's availability and reservation owner.
+
 Example client configuration for an agent assigned to one instance.
 
 ```json
@@ -116,7 +126,7 @@ Example client configuration for an agent assigned to one instance.
   "mcpServers": {
     "waydroid": {
       "command": "/absolute/path/to/waydroid-manager/wmctl",
-      "args": ["mcp", "--profile", "agent-a"]
+      "args": ["mcp", "--profile", "agent-1"]
     }
   }
 }

@@ -5,6 +5,9 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+import wmlease
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -18,7 +21,7 @@ class ProfileTests(unittest.TestCase):
         result = run(ROOT / "wmctl", "plan")
         self.assertEqual(result.returncode, 0, result.stderr)
         profiles = {row["profile"]: row for row in json.loads(result.stdout)}
-        first, second = profiles["agent-a"], profiles["agent-b"]
+        first, second = profiles["agent-1"], profiles["agent-2"]
         self.assertEqual(first["base_images"], second["base_images"])
         for key in ("system_work_dir", "android_data_dir", "writable_overlay_dir", "bridge", "adb_target",
                     "android_display"):
@@ -27,6 +30,9 @@ class ProfileTests(unittest.TestCase):
                          f"/var/lib/waydroid-manager/{os.getuid()}/wma/data")
         self.assertEqual(first["adb_target"], "192.168.231.10:5555")
         self.assertEqual(first["gateway"], "192.168.231.2")
+        self.assertEqual(first["configured_height"], 0)
+        self.assertEqual(first["android_display"]["persist.waydroid.height"], 854)
+        self.assertTrue(first["headless"])
 
     @unittest.skipIf(os.getuid() == 0, "profile creation is a desktop-user command")
     def test_add_headless_profile_skips_occupied_routes_and_keeps_original_config(self):
@@ -54,7 +60,7 @@ class ProfileTests(unittest.TestCase):
             ("192.168.232.10", "192.168.240.20", "overlaps"),
             ("192.168.232.10", "192.168.232.3", "between .4 and .254"),
             ('"wmb"', '"wma"', "duplicate"),
-            ("profiles.agent-b", "profiles.personal", "reserved"),
+            ("profiles.agent-2", "profiles.default", "reserved"),
             ("height = 1080", "height = true", "must be integers"),
         ]
         with TemporaryDirectory() as temporary:
@@ -65,6 +71,27 @@ class ProfileTests(unittest.TestCase):
                     result = run(ROOT / "wmctl", "--config", path, "plan")
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(explanation, result.stderr)
+
+
+class LeaseTests(unittest.TestCase):
+    def test_reservation_blocks_another_client_until_release(self):
+        with TemporaryDirectory() as temporary:
+            lock = Path(temporary) / "test-instance.lock"
+            with patch("wmlease.lock_path", return_value=lock):
+                first = wmlease.reserve("test", "codex")
+                self.assertIsNotNone(first)
+                try:
+                    self.assertEqual(wmlease.owner("test"), "codex")
+                    self.assertIsNone(wmlease.reserve("test", "agy"))
+                finally:
+                    os.close(first)
+                self.assertIsNone(wmlease.owner("test"))
+                second = wmlease.reserve("test", "agy")
+                self.assertIsNotNone(second)
+                try:
+                    self.assertEqual(wmlease.owner("test"), "agy")
+                finally:
+                    os.close(second)
 
 
 class HandoffTests(unittest.TestCase):
