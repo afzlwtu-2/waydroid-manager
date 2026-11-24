@@ -1,0 +1,118 @@
+"""Android display, input, and root provisioning for managed profiles."""
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+
+MAGISK_INIT = Path("/var/lib/waydroid/overlay/system/etc/init")
+GPU_DRIVERS = {
+    "i915": "intel", "xe": "intel", "amdgpu": "radeon", "panfrost": "panfrost",
+    "msm": "freedreno", "vc4": "broadcom", "nouveau": "nouveau", "virtio_gpu": "virtio",
+}
+
+
+def render_device():
+    for device in sorted(Path("/dev/dri").glob("renderD*")):
+        driver = Path("/sys/class/drm") / device.name / "device/driver"
+        if driver.is_symlink() and (name := driver.resolve().name) in GPU_DRIVERS:
+            return device, GPU_DRIVERS[name]
+    return None, None
+
+
+def magisk_available(source):
+    return source.is_dir() and all((source / file).is_file() for file in (
+        "bootanim.rc", "magisk/magisk64", "magisk/magisk.apk",
+    ))
+
+
+def stage_magisk(source, rootfs, directory):
+    if not magisk_available(source):
+        raise ValueError(f"Waydroid Magisk bootstrap is missing at {source}")
+    rc = (source / "bootanim.rc").read_text()
+    match = re.search(r"^\s*mkdir (/dev/magisk_[A-Za-z0-9]+) 700\s*$", rc, re.MULTILINE)
+    if not match:
+        raise ValueError(f"could not identify the in-container Magisk directory in {source / 'bootanim.rc'}")
+    runtime_path = match[1]
+    stage = directory / "magisk-init"
+    stage.mkdir()
+    shutil.copy2(source / "bootanim.rc", stage / "bootanim.rc")
+    shutil.copytree(source / "magisk", stage / "magisk", symlinks=True)
+    for name in ("magisk", "su"):
+        link = rootfs / "system/bin" / name
+        link.unlink(missing_ok=True)
+        link.symlink_to(f"{runtime_path}/{name}")
+    return [(stage / "bootanim.rc", "system/etc/init/bootanim.rc", "file"),
+            (stage / "magisk", "system/etc/init/magisk", "dir")]
+
+
+def start_headless(instance, binary, width, height, account):
+    directory = instance.runtime / "wayland"
+    directory.mkdir(mode=0o700)
+    os.chown(directory, account.pw_uid, account.pw_gid)
+    display = directory / "gamescope-0"
+    # The compositor and its Xwayland helper belong to the systemd profile.
+    # A desktop logout or closing an attached viewer cannot terminate it.
+    child = subprocess.Popen(
+        [binary, "--backend", "headless", "--expose-wayland",
+         "-W", str(width), "-H", str(height), "-w", str(width), "-h", str(height),
+         "--", "/usr/bin/sleep", "infinity"],
+        user=account.pw_uid, group=account.pw_gid,
+        extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
+        env={"PATH": os.defpath, "XDG_RUNTIME_DIR": str(directory)})
+    try:
+        deadline = time.monotonic() + 12
+        while not display.is_socket() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not display.is_socket():
+            raise RuntimeError(f"headless compositor failed to open {display}")
+    except BaseException:
+        child.terminate()
+        raise
+    return display, child
+
+
+def disable_keyboards(guest):
+    # Disabling the IME service keeps Android from selecting a fallback IME,
+    # including a voice-only service, when the active keyboard is removed.
+    components = guest("ime", "list", "-a", "-s").splitlines()
+    for component in components:
+        if "/" in component:
+            guest("pm", "disable", "--user", "0", component)
+    guest("settings", "put", "secure", "show_ime_with_hard_keyboard", "0")
+    deadline = time.monotonic() + 6
+    while remaining := guest("ime", "list", "-s"):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Android still has enabled software input methods: {remaining}")
+        time.sleep(0.3)
+
+
+def configure_root(guest):
+    query = ("INSERT OR REPLACE INTO policies (uid, policy, until, logging, notification) "
+             "VALUES (2000, 2, 0, 1, 0)")
+    deadline = time.monotonic() + 15
+    detail = "the daemon did not report a version"
+    while time.monotonic() < deadline:
+        try:
+            guest("magisk", "--sqlite", query)
+            root = guest("su", "-c", "id -u")
+            if root == "0" and guest("magisk", "-v"):
+                break
+            detail = f"su returned {root!r}"
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or error.stdout or str(error)).strip()
+        time.sleep(0.5)
+    else:
+        raise RuntimeError(f"Magisk did not authorize the Android shell: {detail}")
+
+    package = guest("cmd", "package", "list", "packages", "io.github.huskydg.magisk")
+    if not package:
+        apk = "/data/local/tmp/wmctl-magisk.apk"
+        guest("cp", "/system/etc/init/magisk/magisk.apk", apk)
+        try:
+            guest("chmod", "644", apk)
+            guest("pm", "install", "-r", apk, timeout=30)
+        finally:
+            guest("rm", apk)

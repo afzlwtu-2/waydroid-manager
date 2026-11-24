@@ -1,8 +1,10 @@
 """Run a Waydroid Android image in a profile-owned LXC container."""
 
 from dataclasses import dataclass
+from functools import partial
 import base64
 import binascii
+import configparser
 import fcntl
 import hashlib
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network
@@ -18,14 +20,18 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+import wmandroid
 
 WAYDROID_CONFIGS = Path("/usr/lib/waydroid/data/configs")
 IMAGE_FILES = ("system.img", "vendor.img")
+STOCK_WORK = Path("/var/lib/waydroid")
 DEPENDENCIES = ("systemd-run", "systemctl", "lxc-start", "lxc-stop", "lxc-attach",
                 "ip", "nft", "mount", "dnsmasq", "slirp4netns")
 BINDER_DEVICES = ("binder", "hwbinder", "vndbinder")
 BOOT_TIMEOUT = 130
+START_TIMEOUT = 255
 
 
 @dataclass(frozen=True)
@@ -134,12 +140,13 @@ def systemd_command(args):
                     for arg in args)
 
 
-def start(instance, images, address, width, height, display, adb_key):
+def start(instance, images, address, width, height, display, adb_key, magisk, imported_stock):
     active, _, _ = systemd_status(instance)
     if active != "inactive":
         raise RuntimeError(f"{instance.name} is {active}; stop it before starting again")
     worker = Path(__file__).resolve()
     adb = shutil.which("adb")
+    compositor = shutil.which("gamescope") if display is None else None
     command = [Path(sys.executable).resolve(), worker, instance.name, str(instance.uid)]
     properties = (
         f"RuntimeDirectory={instance.unit_base}",
@@ -149,22 +156,75 @@ def start(instance, images, address, width, height, display, adb_key):
         "PrivateMounts=yes",
         "Delegate=yes",
         "KillMode=mixed",
-        "TimeoutStartSec=160",
+        "TimeoutStartSec=220",
         "TimeoutStopSec=25",
         f"ExecStopPost={systemd_command([*command, 'cleanup'])}",
     )
     run(*sudo_command(), "systemd-run", "--unit", instance.unit, "--description", instance.tag,
         "--service-type=notify", "--collect", "--expand-environment=false",
         *(f"--property={entry}" for entry in properties),
-        *command, "serve", images, str(address), str(width), str(height), display, adb_key or "",
-        Path(adb).resolve() if adb else "", os.environ.get("ADB_VENDOR_KEYS", ""),
-        timeout=190)
+        *command, "serve", images, str(address), str(width), str(height), display or "", adb_key or "",
+        Path(adb).resolve() if adb else "", os.environ.get("ADB_VENDOR_KEYS", ""), magisk or "",
+        Path(compositor).resolve() if compositor else "", "yes" if imported_stock else "no",
+        timeout=START_TIMEOUT)
 
 
 def stop(instance):
     active, _, _ = systemd_status(instance)
     if active != "inactive":
         run(*sudo_command(), "systemctl", "stop", instance.unit, timeout=40)
+
+
+def import_stock(instance, images):
+    worker = Path(__file__).resolve()
+    run(*sudo_command(), Path(sys.executable).resolve(), worker, instance.name, str(instance.uid),
+        "import-stock", images, timeout=600)
+
+
+def copy_stock(instance, images):
+    def require_stopped():
+        if output("lxc-info", "-P", STOCK_WORK / "lxc", "-n", "waydroid", "-sH") != "STOPPED":
+            raise ValueError("stop the stock Waydroid session before importing its data")
+
+    require_stopped()
+    config = configparser.ConfigParser(interpolation=None)
+    with (STOCK_WORK / "waydroid.cfg").open() as handle:
+        config.read_file(handle)
+    stock_images = Path(config["waydroid"]["images_path"])
+    if images.resolve() != stock_images.resolve():
+        raise ValueError(f"import requires the stock images in {stock_images}")
+    props = dict(line.split("=", 1) for line in (STOCK_WORK / "waydroid.prop").read_text().splitlines()
+                 if "=" in line and not line.startswith("#"))
+    source = Path(props["waydroid.host_data_path"]).resolve()
+    if not source.is_dir() or source.stat().st_uid != instance.uid:
+        raise ValueError(f"stock Android data is missing or belongs to a different user: {source}")
+    origin = json.dumps({"data": str(source), "images": str(stock_images.resolve())}) + "\n"
+    marker = instance.state / "stock-origin.json"
+    if instance.state.exists():
+        if marker.is_file() and marker.read_text() == origin:
+            return
+        raise ValueError(f"profile already has data in {instance.state}")
+
+    def copy_directory(path, target):
+        if path.is_dir():
+            target.mkdir(parents=True)
+            run("cp", "--archive", "--reflink=always", "--one-file-system", f"{path}/.", target,
+                timeout=540)
+
+    instance.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(prefix=f".import-{instance.name}-", dir=instance.state.parent) as name:
+        draft = Path(name) / "profile"
+        draft.mkdir(mode=0o700)
+        copy_directory(source, draft / "data")
+        copy_directory(STOCK_WORK / "overlay", draft / "stock-overlay" / "system")
+        copy_directory(STOCK_WORK / "overlay" / "vendor", draft / "stock-overlay" / "vendor")
+        for partition in ("system", "vendor"):
+            copy_directory(STOCK_WORK / "overlay_rw" / partition, draft / "overlay" / partition)
+        (draft / "stock-properties.json").write_text(json.dumps(dict(config.items("properties"))
+                                                                if config.has_section("properties") else {}))
+        (draft / marker.name).write_text(origin)
+        require_stopped()
+        os.rename(draft, instance.state)
 
 
 def delegate_cgroup(instance):
@@ -195,8 +255,12 @@ def mount_images(instance, images):
             directory.mkdir(parents=True, exist_ok=True)
         run("mount", "-o", "ro,loop", images / filename, lower)
         target = rootfs if partition == "system" else rootfs / "vendor"
+        imported = instance.state / "stock-overlay" / partition
+        layers = f"{imported}:{lower}" if imported.is_dir() else str(lower)
+        # A copied upper root cannot retain an inode index tied to the stock lower.
+        index = ",index=off" if imported.is_dir() else ""
         run("mount", "-t", "overlay", "overlay", "-o",
-            f"lowerdir={lower},upperdir={upper},workdir={work}", target)
+            f"lowerdir={layers},upperdir={upper},workdir={work}{index}", target)
     return rootfs
 
 
@@ -229,7 +293,33 @@ def adb_public_key(path):
     raise ValueError(f"{path} is not an ADB public key")
 
 
-def write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key):
+def headless_key(instance):
+    conventional = Path.home() / ".android/adbkey.pub"
+    if conventional.is_file() and conventional.with_suffix("").is_file():
+        return conventional
+    if not shutil.which("adb"):
+        raise ValueError("install adb or configure adb_public_key before starting headless")
+    data_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    directory = data_home / "waydroid-manager" / "adb"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    private_key = directory / instance.name
+    public_key = private_key.with_suffix(".pub")
+    guard = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        if not private_key.exists():
+            run("adb", "keygen", private_key)
+        if not public_key.exists():
+            result = output("adb", "pubkey", private_key)
+            public_key.write_text(result + "\n")
+    finally:
+        os.close(guard)
+    keys = os.environ.get("ADB_VENDOR_KEYS")
+    os.environ["ADB_VENDOR_KEYS"] = f"{keys}:{private_key}" if keys else str(private_key)
+    return public_key
+
+
+def write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key, magisk):
     data = instance.state / "data"
     data.mkdir(exist_ok=True)
     account = pwd.getpwuid(instance.uid)
@@ -254,13 +344,22 @@ def write_container_config(instance, rootfs, binderfs, cgroup, width, height, di
         "persist.waydroid.height": height,
         "persist.adb.tcp.port": 5555,
     }
-    render = next(iter(sorted(Path("/dev/dri").glob("renderD*"))), None)
+    imported = instance.state / "stock-properties.json"
+    if imported.is_file():
+        props = json.loads(imported.read_text()) | props
+    render, vulkan_driver = wmandroid.render_device()
     props.update({
         "ro.hardware.gralloc": "gbm" if render else "default",
         "ro.hardware.egl": "mesa" if render else "swiftshader",
     })
+    intel_video = False
     if render:
         props["gralloc.gbm.device"] = render
+        if (rootfs / f"vendor/lib64/hw/vulkan.{vulkan_driver}.so").is_file():
+            props["ro.hardware.vulkan"] = vulkan_driver
+            props["debug.hwui.renderer"] = "skiavk"
+            intel_video = vulkan_driver == "intel"
+            print(f"Android Vulkan driver {vulkan_driver} on {render}", flush=True)
     pulse = Path("/run/user") / str(instance.uid) / "pulse/native"
     if pulse.is_socket():
         props["waydroid.pulse_runtime_path"] = "/run/xdg/pulse"
@@ -309,6 +408,13 @@ def write_container_config(instance, rootfs, binderfs, cgroup, width, height, di
         key_file = directory / "adb_keys"
         key_file.write_text(adb_public_key(adb_key) + "\n")
         entry(key_file, "adb_keys", "none", "bind,ro,create=file")
+    if intel_video:
+        gpu_init = directory / "wmctl-gpu.rc"
+        gpu_init.write_text("on early-init\n    export ANV_DEBUG video-decode,video-encode\n")
+        entry(gpu_init, "vendor/etc/init/wmctl-gpu.rc", "none", "bind,ro,create=file")
+    if magisk:
+        for source, target, kind in wmandroid.stage_magisk(magisk, rootfs, directory):
+            entry(source, target, "none", f"bind,ro,create={kind}")
     (directory / "config").write_text("\n".join(config) + "\n")
 
 
@@ -424,9 +530,9 @@ def check_children(children):
             raise RuntimeError(f"{child.args[0]} exited with status {child.returncode}")
 
 
-def guest(instance, *args):
+def guest(instance, *args, timeout=6):
     return output(*instance.lxc_command("attach", "--clear-env", "--",
-                                        "/system/bin/" + args[0], *args[1:]), timeout=6)
+                                        "/system/bin/" + args[0], *args[1:]), timeout=timeout)
 
 
 def wait_for_boot(instance, children, address, width, height):
@@ -459,7 +565,8 @@ def wait_for_boot(instance, children, address, width, height):
     raise RuntimeError(f"ADB endpoint {address.ip}:5555 did not open")
 
 
-def serve(instance, images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys):
+def serve(instance, images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys,
+          magisk, compositor, imported_stock):
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     children = []
@@ -467,17 +574,29 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
     adb_server = None
     log = instance.runtime / "lxc.log"
     try:
-        validate_socket(display, instance.uid)
-        session_socket = display.stat()
+        if imported_stock and not (instance.state / "stock-origin.json").is_file():
+            raise ValueError("profile is marked as imported, but its stock data is missing")
         cgroup = delegate_cgroup(instance)
         run("mount", "--make-rprivate", "/")
+        if compositor:
+            display, process = wmandroid.start_headless(instance, compositor, width, height,
+                                                       pwd.getpwuid(instance.uid))
+            children.append(process)
+        validate_socket(display, instance.uid)
+        session_socket = display.stat()
         rootfs = mount_images(instance, images)
         binderfs = mount_binder(instance)
-        write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key)
+        write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key, magisk)
         start_network(instance, address, children)
         lxc = subprocess.Popen(instance.lxc_command("start", "-F", "-l", "INFO", "-o", log))
         children.append(lxc)
         wait_for_boot(instance, children, address, width, height)
+        android = partial(guest, instance)
+        wmandroid.disable_keyboards(android)
+        if compositor:
+            android("settings", "put", "global", "stay_on_while_plugged_in", "7")
+        if magisk:
+            wmandroid.configure_root(android)
         if adb_binary:
             adb_server = start_adb_server(instance, adb_binary, adb_vendor_keys)
             deadline = time.monotonic() + 4
@@ -525,10 +644,15 @@ def main():
     instance = Instance(name, int(uid))
     if action == "cleanup":
         cleanup_network(instance)
+    elif action == "import-stock":
+        images, = args
+        copy_stock(instance, Path(images))
     elif action == "serve" and os.environ.get("RUNTIME_DIRECTORY") == str(instance.runtime):
-        images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys = args
+        (images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys,
+         magisk, compositor, imported_stock) = args
         serve(instance, Path(images), IPv4Interface(address), int(width), int(height),
-              Path(display), Path(adb_key) if adb_key else None, adb_binary, adb_vendor_keys)
+              Path(display) if display else None, Path(adb_key) if adb_key else None, adb_binary,
+              adb_vendor_keys, Path(magisk) if magisk else None, compositor, imported_stock == "yes")
     else:
         raise ValueError("unexpected Waydroid Manager service invocation")
 

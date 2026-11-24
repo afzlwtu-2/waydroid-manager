@@ -65,18 +65,35 @@ def server_for(config, allowed_profile):
         return await wmctl("adb", profile, *args, timeout=timeout)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=True)
-    async def waydroid_profiles() -> dict[str, list[dict[str, str | int]]]:
+    async def waydroid_profiles() -> dict[str, list[dict[str, str | int | bool]]]:
         """List available managed profiles, runtime state, configured resolution and ADB targets."""
         profiles = (allowed_profile,) if allowed_profile else ()
         result = await wmctl("status", "--json", *profiles, timeout=15)
         return {"profiles": json.loads(result.stdout)}
 
     @mcp.tool()
-    async def waydroid_profile_action(profile: str, action: Literal["start", "stop", "restart"]) -> str:
+    async def waydroid_profile_action(profile: str, action: Literal["start", "stop", "restart"],
+                                      headless: bool | None = None) -> str:
         """Start, stop or restart a named profile. Starting waits for Android and its ADB port."""
         check_profile(profile)
-        result = await wmctl(action, profile, timeout=200)
+        options = ()
+        if headless is not None and action != "stop":
+            options = ("--headless" if headless else "--window",)
+        result = await wmctl(action, profile, *options, timeout=305)
         return command_text(result.stdout) or f"{profile} stopped."
+
+    if allowed_profile is None:
+        @mcp.tool()
+        async def waydroid_add_profile(profile: str, width: int = 1280, height: int = 720,
+                                       headless: bool = True, address: str | None = None) -> str:
+            """Register a new managed profile and allocate a private address."""
+            options = ["--width", str(width), "--height", str(height)]
+            if headless:
+                options.append("--headless")
+            if address:
+                options.extend(("--address", address))
+            result = await wmctl("add", profile, *options)
+            return command_text(result.stdout)
 
     @mcp.tool()
     async def android_shell(profile: str, command: str) -> str:

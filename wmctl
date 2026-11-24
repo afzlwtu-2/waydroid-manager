@@ -2,7 +2,9 @@
 """Launch and manage isolated Waydroid profiles."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import fcntl
+import hashlib
 from ipaddress import IPv4Interface, IPv4Network, ip_interface
 import json
 import os
@@ -10,7 +12,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import tomllib
+import wmandroid
 import wmruntime as runtime
 
 ROOT = Path(__file__).resolve().parent
@@ -30,6 +34,8 @@ class Profile:
     width: int
     height: int
     adb_key: Path | None = None
+    headless: bool = False
+    imported_stock: bool = False
 
     @property
     def backend(self):
@@ -53,6 +59,8 @@ class Profile:
             "host_address": str(self.address.network.network_address + 1),
             "gateway": str(self.address.network.network_address + 2),
             "adb_target": self.adb_target,
+            "headless": self.headless,
+            "imported_stock": self.imported_stock,
             "android_display": {
                 "persist.waydroid.width": self.width,
                 "persist.waydroid.height": self.height,
@@ -73,7 +81,12 @@ def load_profiles(path):
     instances = set()
     networks = [STOCK_NETWORK]
     for name, entry in entries.items():
-        if name in {"personal", "default"} or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name):
+        imported = entry.get("imported_stock", False)
+        headless = entry.get("headless", False)
+        if type(imported) is not bool or type(headless) is not bool:
+            raise ValueError(f"{name}: imported_stock and headless must be booleans")
+        if (name == "default" or (name == "personal" and not imported)
+                or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name)):
             raise ValueError(f"invalid or reserved profile name: {name}")
         instance = entry["instance"]
         if instance == "default" or not re.fullmatch(r"[a-z][a-z0-9]{0,5}", instance):
@@ -94,10 +107,63 @@ def load_profiles(path):
         key = Path(entry["adb_public_key"]).expanduser() if "adb_public_key" in entry else None
         if key is not None and not key.is_absolute():
             key = path.resolve().parent / key
-        profiles[name] = Profile(name, instance, address, width, height, key)
+        profiles[name] = Profile(name, instance, address, width, height, key, headless, imported)
         instances.add(instance)
         networks.append(address.network)
     return images, profiles
+
+
+def new_profile(config, args, import_stock=False):
+    config = config.resolve()
+    guard = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        text = config.read_text()
+        images, profiles = load_profiles(config)
+        if args.profile in profiles:
+            raise ValueError(f"profile already exists: {args.profile}")
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", args.profile):
+            raise ValueError(f"invalid profile name: {args.profile}")
+        instance = args.instance or "wm" + hashlib.sha256(args.profile.encode()).hexdigest()[:4]
+        address = args.address
+        if address is None:
+            taken = {profile.address.network for profile in profiles.values()} | {STOCK_NETWORK}
+            for suffix in range(231, 255):
+                candidate = IPv4Interface(f"192.168.{suffix}.10/24")
+                if candidate.network not in taken and not runtime.overlapping_routes(candidate.network):
+                    address = str(candidate)
+                    break
+            else:
+                raise ValueError("no available automatic subnet; specify --address")
+        values = {"instance": instance, "address": address, "width": args.width,
+                  "height": args.height, "headless": args.headless,
+                  "imported_stock": import_stock}
+        if args.adb_public_key is not None:
+            values["adb_public_key"] = args.adb_public_key
+        entry = f"\n[profiles.{args.profile}]\n" + "".join(
+            f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in values.items())
+        with tempfile.NamedTemporaryFile(mode="w", prefix=".wmctl-", dir=config.parent,
+                                         delete=False, encoding="utf-8") as handle:
+            name = Path(handle.name)
+            try:
+                os.fchmod(handle.fileno(), config.stat().st_mode & 0o777)
+                handle.write(text.rstrip() + "\n" + entry)
+                handle.flush()
+                os.fsync(handle.fileno())
+                _, updated = load_profiles(name)
+                profile = updated[args.profile]
+                occupied = runtime.overlapping_routes(profile.address.network)
+                if occupied:
+                    raise ValueError(f"{profile.address.network} overlaps host routes: {', '.join(occupied)}")
+                if import_stock:
+                    runtime.import_stock(profile.backend, images)
+                os.replace(name, config)
+                os.fsync(guard)
+                return profile
+            finally:
+                name.unlink(missing_ok=True)
+    finally:
+        os.close(guard)
 
 
 def check_host(images, profiles):
@@ -120,12 +186,20 @@ def check_host(images, profiles):
         path = runtime.WAYDROID_CONFIGS / filename
         checks.append((path.is_file(), f"Waydroid template {path}"))
 
-    try:
-        display = runtime.wayland_socket()
-    except ValueError as error:
-        checks.append((False, str(error)))
-    else:
-        checks.append((True, f"Wayland display socket {display}"))
+    if any(not profile.headless for profile in profiles):
+        try:
+            display = runtime.wayland_socket()
+        except ValueError as error:
+            checks.append((False, str(error)))
+        else:
+            checks.append((True, f"Wayland display socket {display}"))
+    if any(profile.headless for profile in profiles):
+        checks.append((shutil.which("gamescope") is not None, "gamescope headless compositor"))
+    checks.append((wmandroid.magisk_available(wmandroid.MAGISK_INIT),
+                   f"Waydroid Magisk bootstrap {wmandroid.MAGISK_INIT}"))
+    device, driver = wmandroid.render_device()
+    if device:
+        checks.append((True, f"GPU render node {device} ({driver})"))
 
     for profile in profiles:
         backend = profile.backend
@@ -143,13 +217,37 @@ def check_host(images, profiles):
     return checks
 
 
+def install_agent_guard():
+    local_bin = Path.home() / ".local/bin"
+    local_bin.mkdir(parents=True, exist_ok=True)
+    links = {
+        local_bin / "wmctl": ROOT / "wmctl",
+        local_bin / "waydroid": ROOT / "waydroid-agent",
+    }
+    for path, target in links.items():
+        if os.path.lexists(path) and not (path.is_symlink() and path.resolve() == target):
+            raise ValueError(f"refusing to replace an existing command: {path}")
+    for path, target in links.items():
+        if not path.is_symlink():
+            path.symlink_to(target)
+    print(f"Agent commands installed in {local_bin}")
+
+
+def adb_environment(instance):
+    env = os.environ.copy()
+    if "ADB_SERVER_SOCKET" not in env and instance.adb_socket.is_socket():
+        env["ADB_SERVER_SOCKET"] = f"localfilesystem:{instance.adb_socket}"
+    return env
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "profiles.toml")
     commands = parser.add_subparsers(dest="command", required=True)
     plan = commands.add_parser("plan", help="show requested runtime settings without applying them")
     plan.add_argument("profile", nargs="?")
-    commands.add_parser("doctor", help="check host prerequisites without starting Waydroid")
+    doctor = commands.add_parser("doctor", help="check host prerequisites without starting Waydroid")
+    doctor.add_argument("profile", nargs="?")
     status = commands.add_parser("status", help="show runtime state and ADB addresses")
     status.add_argument("profile", nargs="?")
     status.add_argument("--json", action="store_true", help="emit machine-readable profile state")
@@ -159,7 +257,31 @@ def main():
         ("restart", "restart a profile using its saved Android data"),
         ("logs", "show the journal for a profile"),
     ):
-        commands.add_parser(command, help=help_text).add_argument("profile")
+        lifecycle = commands.add_parser(command, help=help_text)
+        lifecycle.add_argument("profile")
+        if command in ("start", "restart"):
+            mode = lifecycle.add_mutually_exclusive_group()
+            mode.add_argument("--headless", dest="headless", action="store_true")
+            mode.add_argument("--window", dest="headless", action="store_false")
+            lifecycle.set_defaults(headless=None)
+    for command, help_text in (
+        ("add", "register a new independent profile"),
+        ("import-stock", "clone the stopped stock Waydroid data into a new profile"),
+    ):
+        create = commands.add_parser(command, help=help_text)
+        create.add_argument("profile")
+        create.add_argument("--instance")
+        create.add_argument("--address")
+        create.add_argument("--width", type=int, default=1280)
+        create.add_argument("--height", type=int, default=720)
+        create.add_argument("--headless", action="store_true")
+        create.add_argument("--adb-public-key")
+    commands.add_parser("attach", help="open an interactive Android viewer").add_argument("profile")
+    commands.add_parser("install-agent-guard",
+                        help="install desktop-user commands that direct agents to wmctl")
+    shell = commands.add_parser("shell", help="connect and open the profile's Android shell")
+    shell.add_argument("profile")
+    shell.add_argument("arguments", nargs=argparse.REMAINDER)
     adb = commands.add_parser("adb", help="connect or run an ADB command against a profile")
     adb.add_argument("profile")
     adb.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -167,6 +289,17 @@ def main():
     mcp.add_argument("--profile", help="expose a single named profile to this client")
     args = parser.parse_args()
     try:
+        if args.command == "install-agent-guard":
+            if os.getuid() == 0:
+                raise ValueError("run wmctl as your desktop user")
+            install_agent_guard()
+            return 0
+        if args.command in ("add", "import-stock"):
+            if os.getuid() == 0:
+                raise ValueError("run wmctl as your desktop user")
+            profile = new_profile(args.config, args, import_stock=args.command == "import-stock")
+            print(f"{profile.name} added at {profile.adb_target} ({profile.width}x{profile.height})")
+            return 0
         images, profiles = load_profiles(args.config)
         name = getattr(args, "profile", None)
         if name is not None and name not in profiles:
@@ -190,7 +323,9 @@ def main():
                 if args.json:
                     states.append({"profile": profile.name, "state": active, "substate": substate,
                                    "adb_target": target, "configured_width": profile.width,
-                                   "configured_height": profile.height})
+                                   "configured_height": profile.height,
+                                   "headless": (profile.backend.runtime / "wayland").is_dir()
+                                   if active == "active" else profile.headless})
                 else:
                     print(f"{profile.name}\t{active} ({substate})\t{target}")
             if args.json:
@@ -208,15 +343,20 @@ def main():
         profile = profiles[name]
         backend = profile.backend
         if args.command in ("start", "restart"):
-            display = runtime.wayland_socket()
-            for passed, detail in check_host(images, selected):
+            if args.headless is not None:
+                profile = replace(profile, headless=args.headless)
+            display = None if profile.headless else runtime.wayland_socket()
+            for passed, detail in check_host(images, [profile]):
                 if not passed:
                     raise ValueError(f"preflight failed: {detail}")
             if args.command == "restart":
                 runtime.stop(backend)
+            adb_key = profile.adb_key
+            if profile.headless and not adb_key:
+                adb_key = runtime.headless_key(backend)
             try:
                 runtime.start(backend, images, profile.address, profile.width, profile.height,
-                              display, profile.adb_key)
+                              display, adb_key, wmandroid.MAGISK_INIT, profile.imported_stock)
             except subprocess.SubprocessError as error:
                 raise RuntimeError(f"{profile.name} failed to start. Run wmctl logs {profile.name}") from error
             print(f"{profile.name} is ready at {profile.adb_target} ({profile.width}x{profile.height})")
@@ -225,13 +365,22 @@ def main():
         elif args.command == "logs":
             return subprocess.call([*runtime.sudo_command(), "journalctl", "--no-pager", "-n", "200",
                                     "-u", backend.unit])
-        elif args.command == "adb":
+        elif args.command in ("adb", "attach", "shell"):
             active, _, target = runtime.systemd_status(backend)
             if active != "active" or not target:
                 raise ValueError(f"{profile.name} is stopped or still starting")
-            env = os.environ.copy()
-            if "ADB_SERVER_SOCKET" not in env and backend.adb_socket.is_socket():
-                env["ADB_SERVER_SOCKET"] = f"localfilesystem:{backend.adb_socket}"
+            env = adb_environment(backend)
+            if args.command in ("attach", "shell"):
+                if args.command == "attach":
+                    runtime.wayland_socket()
+                runtime.run("adb", "connect", target, capture_output=True, env=env)
+                runtime.run("adb", "-s", target, "get-state", capture_output=True, env=env)
+            if args.command == "attach":
+                os.execvpe("scrcpy", ["scrcpy", "--serial", target, "--no-audio",
+                                      "--no-clipboard-autosync", "--window-title",
+                                      f"Waydroid Manager — {profile.name}"], env)
+            if args.command == "shell":
+                os.execvpe("adb", ["adb", "-s", target, "shell", *args.arguments], env)
             if not args.arguments:
                 os.execvpe("adb", ["adb", "connect", target], env)
             if args.arguments[0] not in ADB_DEVICE_COMMANDS:

@@ -1,0 +1,4 @@
+#!/bin/sh
+printf '%s\n' 'Use wmctl for Waydroid instances.' \
+    'Run wmctl status to choose a profile, or wmctl --help for commands.' >&2
+exit 64

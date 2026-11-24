@@ -1,4 +1,4 @@
-# The personal Waydroid session stays outside manager control.
+# Managed profiles use the stock read-only images. The original stock data is retained.
 [images]
 directory = "/var/lib/waydroid/images"
 
@@ -13,3 +13,12 @@ instance = "wmb"
 address = "192.168.232.10/24"
 width = 1920
 height = 1080
+
+[profiles.personal]
+instance = "wmhome"
+address = "192.168.233.10/24"
+width = 1280
+height = 720
+headless = false
+imported_stock = true
+adb_public_key = "~/.android/adbkey.pub"

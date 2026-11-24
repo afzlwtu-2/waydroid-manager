@@ -17,7 +17,8 @@ class ProfileTests(unittest.TestCase):
     def test_plan_shares_images_and_keeps_writable_paths_and_targets_separate(self):
         result = run(ROOT / "wmctl", "plan")
         self.assertEqual(result.returncode, 0, result.stderr)
-        first, second = json.loads(result.stdout)
+        profiles = {row["profile"]: row for row in json.loads(result.stdout)}
+        first, second = profiles["agent-a"], profiles["agent-b"]
         self.assertEqual(first["base_images"], second["base_images"])
         for key in ("system_work_dir", "android_data_dir", "writable_overlay_dir", "bridge", "adb_target",
                     "android_display"):
@@ -27,8 +28,27 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(first["adb_target"], "192.168.231.10:5555")
         self.assertEqual(first["gateway"], "192.168.231.2")
 
+    @unittest.skipIf(os.getuid() == 0, "profile creation is a desktop-user command")
+    def test_add_headless_profile_skips_occupied_routes_and_keeps_original_config(self):
+        fixture = (ROOT / "profiles.toml").read_text().split("[profiles.personal]", 1)[0].rstrip()
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            config = directory / "profiles.toml"
+            config.write_text(fixture + "\n")
+            ip = directory / "ip"
+            ip.write_text("#!/bin/sh\nprintf '%s\\n' '[{\"dst\": \"192.168.233.0/24\"}]'\n")
+            ip.chmod(0o755)
+            env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}")
+            addition = run(ROOT / "wmctl", "--config", config, "add", "batch", "--headless", env=env)
+            self.assertEqual(addition.returncode, 0, addition.stderr)
+            self.assertTrue(config.read_text().startswith(fixture))
+            plan = run(ROOT / "wmctl", "--config", config, "plan", "batch")
+            added, = json.loads(plan.stdout)
+            self.assertEqual(added["adb_target"], "192.168.234.10:5555")
+            self.assertTrue(added["headless"])
+
     def test_rejects_duplicate_and_stock_networks_and_personal_name(self):
-        config = (ROOT / "profiles.toml").read_text()
+        config = (ROOT / "profiles.toml").read_text().split("[profiles.personal]", 1)[0]
         invalid = [
             ("192.168.232.10", "192.168.231.20", "overlaps"),
             ("192.168.232.10", "192.168.240.20", "overlaps"),

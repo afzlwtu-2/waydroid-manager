@@ -1,9 +1,9 @@
 # Waydroid Manager
 
-`wmctl` runs extra Android instances on your existing Wayland desktop. Each
-profile has its own full Android window, resolution, IPv4 address, authenticated
-ADB endpoint, user data and writable overlays. Profiles can mount the same
-Waydroid system and vendor images read-only.
+`wmctl` runs Android profiles on your Wayland desktop or with a persistent
+headless display. Each profile has its own resolution, IPv4 address, authenticated
+ADB endpoint, user data and writable overlays. Profiles share the read-only
+Waydroid system and vendor images.
 
 ## Start a profile
 
@@ -27,10 +27,55 @@ window and connect again. You can also connect directly with `adb connect
 | --- | --- | --- | --- |
 | `agent-a` | `192.168.231.10` | `192.168.231.10:5555` | 1280 × 720 |
 | `agent-b` | `192.168.232.10` | `192.168.232.10:5555` | 1920 × 1080 |
+| `personal` | `192.168.233.10` | `192.168.233.10:5555` | 1280 × 720 |
 
 Start `agent-b` the same way while `agent-a` is running. Use `./wmctl restart
 agent-a` to apply configuration changes and keep the profile's Android data.
 Use `./wmctl logs agent-a` to see its boot logs or diagnose a failed launch.
+
+## Create and attach to a headless profile
+
+```sh
+wmctl add build-test --headless --width 1600 --height 900
+wmctl start build-test
+wmctl shell build-test su -c id
+wmctl attach build-test
+```
+
+`add` picks an unused private subnet. Pass `--address 192.168.238.20/24`
+to choose one explicitly. Use `start PROFILE --headless` or `--window`
+to override the configured display mode for one launch.
+
+Headless profiles use a dedicated Gamescope compositor supervised by the same
+system service as Android. Closing the scrcpy viewer leaves that compositor
+and Android running. `attach` can reconnect to the same display on the
+desktop. Headless startup authorizes the configured ADB key, or selects the
+desktop user's key and creates a manager key when needed.
+
+## Personal Waydroid
+
+`wmctl start personal` opens the imported personal profile. On another
+installation, `wmctl import-stock personal` registers and clones its stopped
+Waydroid profile using filesystem reflinks. It carries forward Android data,
+stock overlays and custom properties while keeping the original storage
+available for rollback.
+
+`wmctl install-agent-guard` adds user-level `wmctl` and `waydroid` commands
+in `~/.local/bin`. The `waydroid` command directs agents to the manager.
+The original package command is available at `/usr/bin/waydroid`.
+
+## Root, input and graphics
+
+Each managed profile gets Magisk from the host's Waydroid bootstrap at
+`/var/lib/waydroid/overlay/system/etc/init`. The profile grants `su` to the
+authenticated Android ADB shell. Startup disables Android keyboard and
+voice-input services. Physical keyboard input still works.
+
+The manager passes the host GPU render node through to Android and selects
+the matching Vulkan driver in the vendor image. On Intel it enables the
+available ANV Vulkan Video extensions. Android apps using MediaCodec depend
+on the codecs supplied by the image. The installed image exposes software
+encoders, and the attached viewer can decode its stream using host VA-API.
 
 ## Configuration
 
@@ -50,6 +95,7 @@ starting user's `PATH`, each profile gets a private host ADB server for
 The backend uses the installed Waydroid LXC templates and requires a Linux
 systemd host with cgroup v2, Binder, LXC, `ip`, `nft`, `dnsmasq`, `slirp4netns`,
 `sudo` and Python 3.11 or newer. Install Android Platform Tools for `adb`.
+Gamescope is required for headless mode and scrcpy for attaching a viewer.
 
 ## MCP for AI agents
 
@@ -72,9 +118,9 @@ Example client configuration for an agent assigned to one instance.
 }
 ```
 
-Leave out `--profile` to expose all profiles in the selected configuration.
-The server offers profile discovery and lifecycle controls, Android shell
+Leave out `--profile` to expose all profiles and profile creation in the
+selected configuration. The server offers discovery and lifecycle controls, Android shell
 commands, PNG screenshots and APK installation. Use `android_shell` with
 `input` or `am` to interact with Android apps. Set `adb_public_key` for
-unattended access and set the client's tool timeout to at least 200 seconds
+unattended access and set the client's tool timeout to at least 305 seconds
 for cold boots.
