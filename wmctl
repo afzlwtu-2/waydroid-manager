@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import fcntl
+from functools import partial
 import hashlib
 from ipaddress import IPv4Interface, IPv4Network, ip_interface
 import json
@@ -323,6 +324,13 @@ fi
                 *instance.lxc_command("attach", "--clear-env", "--", "/system/bin/sh", "-c", shell))
 
 
+def audio_percent(value):
+    percent = int(value)
+    if not 0 <= percent <= 100:
+        raise argparse.ArgumentTypeError("volume must be between 0 and 100")
+    return percent
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "profiles.toml")
@@ -351,6 +359,11 @@ def main():
             lifecycle.add_argument("--height", type=int, help="Android display height, or 0 for the work area")
             lifecycle.add_argument("--orientation", choices=("portrait", "landscape"),
                                    help="swap dimensions as needed for this orientation")
+            audio = lifecycle.add_mutually_exclusive_group()
+            audio.add_argument("--volume", dest="percent", type=audio_percent, metavar="PERCENT",
+                               help="set Android media volume from 0 to 100")
+            audio.add_argument("--mute", dest="percent", action="store_const", const=0,
+                               help="start with Android media volume at zero")
     for command, help_text in (
         ("add", "register a new independent profile"),
         ("import-stock", "clone the stopped stock Waydroid data into a new profile"),
@@ -373,6 +386,13 @@ def main():
     rename.add_argument("new_name")
     rename.add_argument("--testing-only", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("attach", help="show the native window or open a headless viewer").add_argument("profile")
+    volume = commands.add_parser("volume", help="read or set a running profile's Android media volume")
+    volume.add_argument("profile")
+    audio = volume.add_mutually_exclusive_group()
+    audio.add_argument("percent", nargs="?", type=audio_percent, metavar="PERCENT",
+                       help="set a level from 0 to 100")
+    audio.add_argument("--mute", action="store_true",
+                       help="set Android media volume to zero")
     guard = commands.add_parser("install-agent-guard",
                                 help="install commands that direct agents to wmctl")
     guard.add_argument("--system", action="store_true",
@@ -495,7 +515,8 @@ def main():
                 adb_key = runtime.headless_key(backend)
             try:
                 runtime.start(backend, images, profile.address, width, height,
-                              display, adb_key, wmandroid.MAGISK_INIT, profile.imported_stock)
+                              display, adb_key, wmandroid.MAGISK_INIT, profile.imported_stock,
+                              args.percent)
             except subprocess.SubprocessError as error:
                 raise RuntimeError(f"{profile.name} failed to start. Run wmctl logs {profile.name}") from error
             print(f"{profile.name} is ready at {profile.adb_target} ({width}x{height})")
@@ -504,6 +525,13 @@ def main():
         elif args.command == "logs":
             return subprocess.call([*runtime.sudo_command(), "journalctl", "--no-pager", "-n", "200",
                                     "-u", backend.unit])
+        elif args.command == "volume":
+            active, _, _ = runtime.systemd_status(backend)
+            if active != "active":
+                raise ValueError(f"{profile.name} is stopped or still starting")
+            requested = 0 if args.mute else args.percent
+            percent, level, maximum = wmandroid.media_volume(partial(runtime.guest, backend), requested)
+            print(f"{profile.name}: Android media volume {percent}% (level {level}/{maximum})")
         elif args.command in ("adb", "attach", "shell"):
             active, _, target = runtime.systemd_status(backend)
             if active != "active" or not target:

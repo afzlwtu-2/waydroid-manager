@@ -1,4 +1,4 @@
-"""Android display, input, and root provisioning for managed profiles."""
+"""Android display, audio, input, and root controls for managed profiles."""
 
 import os
 from pathlib import Path
@@ -72,6 +72,30 @@ def start_headless(instance, binary, width, height, account):
         child.terminate()
         raise
     return display, child
+
+
+def media_volume(guest, percent=None):
+    command = ("cmd", "media_session", "volume", "--stream", "3")
+
+    def read_level():
+        result = guest(*command, "--get")
+        match = re.search(r"volume is (\d+) in range \[(\d+)\.\.(\d+)\]", result)
+        if not match:
+            raise RuntimeError("Android did not report its media volume.")
+        return tuple(map(int, match.groups()))
+
+    level, minimum, maximum = read_level()
+    if minimum != 0 or maximum <= minimum or not minimum <= level <= maximum:
+        raise RuntimeError("Android reported an unsupported media volume range.")
+    if percent is not None:
+        requested = (percent * maximum + 50) // 100
+        if percent > 0:
+            requested = max(1, requested)
+        guest(*command, "--set", str(requested))
+        level, _, _ = read_level()
+        if level != requested:
+            raise RuntimeError(f"Android kept media volume at level {level}; requested {requested}.")
+    return (level * 100 + maximum // 2) // maximum, level, maximum
 
 
 def disable_keyboards(guest):

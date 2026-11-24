@@ -41,6 +41,21 @@ A running profile restarts in its current display mode unless you specify
 `--headless` or `--window`.
 Use `./wmctl logs agent-1` to see its boot logs or diagnose a failed launch.
 
+## Android audio
+
+```sh
+wmctl start agent-1 --mute
+wmctl start agent-2 --volume 40
+wmctl volume agent-1
+wmctl volume agent-1 60
+wmctl volume agent-1 --mute
+```
+
+`start` and `restart` accept `--volume PERCENT` and `--mute`. These commands
+read and change Android's Media slider for that profile. Android rounds the
+percentage to a supported step and saves the setting. Mute sets the slider
+to zero. Set a positive level to restore sound.
+
 ## Create and attach to a headless profile
 
 ```sh
@@ -133,6 +148,10 @@ Use `waydroid_profiles` to see each profile's availability and reservation owner
 Pass `width`, `height` or `orientation` to `waydroid_claim` or to a lifecycle
 start or restart. For example, `{"width": 1080, "height": 1920}` claims a
 free profile as a portrait tablet.
+
+Set `volume` from 0 to 100 on a claim, start or restart. Use
+`waydroid_volume` to read or change the running profile's Android media level.
+Use 0 to mute.
 
 Use `waydroid_add_profile` to create a named test profile and pass its name
 to `waydroid_claim` when that profile is needed. `waydroid_rename_profile`

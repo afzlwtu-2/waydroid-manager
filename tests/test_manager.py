@@ -1,8 +1,12 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -107,6 +111,22 @@ class ProfileTests(unittest.TestCase):
                     result = run(ROOT / "wmctl", "--config", path, "plan")
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(explanation, result.stderr)
+
+
+class AudioTests(unittest.TestCase):
+    def test_live_mute_sets_zero_instead_of_reading_current_level(self):
+        cli = runpy.run_path(str(ROOT / "wmctl"))
+        command = ("cmd", "media_session", "volume", "--stream", "3")
+        with patch.object(sys, "argv", ["wmctl", "volume", "agent-2", "--mute"]), \
+                patch("os.getuid", return_value=1000), \
+                patch("wmruntime.systemd_status", return_value=("active", "running", "")), \
+                patch("wmruntime.guest", side_effect=("volume is 5 in range [0..15]", "",
+                                                     "volume is 0 in range [0..15]")) as guest, \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli["main"](), 0)
+        self.assertEqual([call.args[1:] for call in guest.call_args_list],
+                         [(*command, "--get"), (*command, "--set", "0"), (*command, "--get")])
+        self.assertIn("Android media volume 0%", output.getvalue())
 
 
 class LeaseTests(unittest.TestCase):

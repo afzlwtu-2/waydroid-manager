@@ -149,7 +149,8 @@ def systemd_command(args):
                     for arg in args)
 
 
-def start(instance, images, address, width, height, display, adb_key, magisk, imported_stock):
+def start(instance, images, address, width, height, display, adb_key, magisk, imported_stock,
+          media_percent=None):
     active, _, _ = systemd_status(instance)
     if active != "inactive":
         raise RuntimeError(f"{instance.name} is {active}; stop it before starting again")
@@ -175,6 +176,7 @@ def start(instance, images, address, width, height, display, adb_key, magisk, im
         *command, "serve", images, str(address), str(width), str(height), display or "", adb_key or "",
         Path(adb).resolve() if adb else "", os.environ.get("ADB_VENDOR_KEYS", ""), magisk or "",
         Path(compositor).resolve() if compositor else "", "yes" if imported_stock else "no",
+        "" if media_percent is None else str(media_percent),
         timeout=START_TIMEOUT)
 
 
@@ -561,8 +563,9 @@ def check_children(children):
 
 
 def guest(instance, *args, timeout=6):
-    return output(*instance.lxc_command("attach", "--clear-env", "--",
-                                        "/system/bin/" + args[0], *args[1:]), timeout=timeout)
+    prefix = sudo_command() if os.geteuid() != 0 else ()
+    return output(*prefix, *instance.lxc_command("attach", "--clear-env", "--",
+                                                 "/system/bin/" + args[0], *args[1:]), timeout=timeout)
 
 
 def wait_for_boot(instance, children, address, width, height):
@@ -596,7 +599,7 @@ def wait_for_boot(instance, children, address, width, height):
 
 
 def serve(instance, images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys,
-          magisk, compositor, imported_stock):
+          magisk, compositor, imported_stock, media_percent):
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     children = []
@@ -622,6 +625,8 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
         children.append(lxc)
         wait_for_boot(instance, children, address, width, height)
         android = partial(guest, instance)
+        if media_percent is not None:
+            wmandroid.media_volume(android, media_percent)
         wmandroid.disable_keyboards(android)
         if compositor:
             android("settings", "put", "global", "stay_on_while_plugged_in", "7")
@@ -683,10 +688,11 @@ def main():
         copy_stock(instance, Path(images))
     elif action == "serve" and os.environ.get("RUNTIME_DIRECTORY") == str(instance.runtime):
         (images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys,
-         magisk, compositor, imported_stock) = args
+         magisk, compositor, imported_stock, media_percent) = args
         serve(instance, Path(images), IPv4Interface(address), int(width), int(height),
               Path(display) if display else None, Path(adb_key) if adb_key else None, adb_binary,
-              adb_vendor_keys, Path(magisk) if magisk else None, compositor, imported_stock == "yes")
+              adb_vendor_keys, Path(magisk) if magisk else None, compositor, imported_stock == "yes",
+              int(media_percent) if media_percent else None)
     else:
         raise ValueError("unexpected Waydroid Manager service invocation")
 

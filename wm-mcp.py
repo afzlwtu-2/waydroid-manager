@@ -25,11 +25,12 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 Orientation = Literal["portrait", "landscape"]
 
 
-def launch_options(headless, width, height, orientation):
+def launch_options(headless, width, height, orientation, volume):
     options = []
     if headless is not None:
         options.append("--headless" if headless else "--window")
-    for flag, value in (("--width", width), ("--height", height), ("--orientation", orientation)):
+    for flag, value in (("--width", width), ("--height", height), ("--orientation", orientation),
+                        ("--volume", volume)):
         if value is not None:
             options.extend((flag, str(value)))
     return options
@@ -126,10 +127,11 @@ def server_for(config, allowed_profile, testing_agent):
         @mcp.tool(structured_output=True)
         async def waydroid_claim(profile: str | None = None, headless: bool = True,
                                  width: int | None = None, height: int | None = None,
-                                 orientation: Orientation | None = None) -> dict[str, str | int | bool]:
-            """Reserve and boot any free test profile. Set width, height or portrait/landscape for this boot."""
+                                 orientation: Orientation | None = None,
+                                 volume: int | None = None) -> dict[str, str | int | bool]:
+            """Reserve and boot a free test profile. Set display options and media volume (0–100, 0 mutes)."""
             nonlocal reservation
-            options = launch_options(headless, width, height, orientation)
+            options = launch_options(headless, width, height, orientation, volume)
             async with gate:
                 if reservation is not None:
                     if profile not in (None, reservation[0]):
@@ -140,6 +142,8 @@ def server_for(config, allowed_profile, testing_agent):
                         status, = await get_status(reservation[0])
                     elif width is not None or height is not None or orientation:
                         raise ToolError("Use waydroid_profile_action restart to resize the running test profile.")
+                    elif volume is not None:
+                        raise ToolError("Use waydroid_volume to change audio on the running test profile.")
                     return {key: status[key] for key in ("profile", "adb_target", "width", "height", "headless")}
                 for candidate in await get_status():
                     name = candidate["profile"]
@@ -175,13 +179,25 @@ def server_for(config, allowed_profile, testing_agent):
     @mcp.tool()
     async def waydroid_profile_action(profile: str, action: Literal["start", "stop", "restart"],
                                       headless: bool | None = None, width: int | None = None,
-                                      height: int | None = None, orientation: Orientation | None = None) -> str:
-        """Start, stop or restart a profile. Set width, height or portrait/landscape on a start or restart."""
+                                      height: int | None = None, orientation: Orientation | None = None,
+                                      volume: int | None = None) -> str:
+        """Start, stop or restart a profile. Start and restart accept display options and media volume (0–100)."""
         async with gate:
             check_profile(profile)
-            options = launch_options(headless, width, height, orientation) if action != "stop" else ()
+            if action == "stop" and volume is not None:
+                raise ToolError("Set volume on a start or restart, or use waydroid_volume.")
+            options = launch_options(headless, width, height, orientation, volume) if action != "stop" else ()
             result = await wmctl(action, profile, *options, timeout=305)
         return command_text(result.stdout) or f"{profile} stopped."
+
+    @mcp.tool()
+    async def waydroid_volume(profile: str, volume: int | None = None) -> str:
+        """Read Android media volume, or set it to 0–100 percent. Set 0 to mute."""
+        async with gate:
+            check_profile(profile)
+            level = (str(volume),) if volume is not None else ()
+            result = await wmctl("volume", profile, *level)
+        return command_text(result.stdout)
 
     if allowed_profile is None:
         @mcp.tool()
