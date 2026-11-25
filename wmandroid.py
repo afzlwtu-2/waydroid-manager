@@ -28,6 +28,24 @@ def magisk_available(source):
     ))
 
 
+def stage_wayland_keylayout(rootfs, directory):
+    """Build a wayland_keyboard keylayout without Meta/Windows keys."""
+    generic = rootfs / "system/usr/keylayout/Generic.kl"
+    if not generic.is_file():
+        return None
+    # Unmapping META_LEFT/META_RIGHT keeps WM Super/Meta shortcuts (such as
+    # workspace switches) from passing Meta to Android and triggering Assistant.
+    meta_line = re.compile(r"^\s*key\s+(?:(?:125|126)\b|.*\b(?:META_LEFT|META_RIGHT)\b)")
+    lines = [
+        line for line in generic.read_text().splitlines(keepends=True)
+        if not meta_line.match(line.split("#", 1)[0])
+    ]
+    layout = directory / "wayland_keyboard.kl"
+    layout.write_text("".join(lines))
+    layout.chmod(0o644)
+    return layout, "system/usr/keylayout/wayland_keyboard.kl"
+
+
 def stage_magisk(source, rootfs, directory):
     if not magisk_available(source):
         raise ValueError(f"Waydroid Magisk bootstrap is missing at {source}")

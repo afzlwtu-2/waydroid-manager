@@ -139,7 +139,9 @@ Each managed profile gets Magisk from the host's Waydroid bootstrap at
 app is installed, replacing the boot-installed stub when present. Android
 apps can request `su` through Magisk's per-app approval prompt. The profile
 grants `su` to the authenticated Android ADB shell. Startup disables Android
-keyboard and voice-input services. Physical keyboard input still works.
+keyboard and voice-input services, and unmaps Left/Right Meta (Windows) keys on
+Waydroid's `wayland_keyboard` input device so WM `Meta` shortcuts do not leak
+into Android or trigger Google Assistant. Physical keyboard input still works.
 
 The manager passes the host GPU render node through to Android and selects
 the matching Vulkan driver in the vendor image. On Intel, Android's UI uses

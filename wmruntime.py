@@ -523,6 +523,9 @@ def write_container_config(instance, rootfs, binderfs, cgroup, width, height, di
         key_file.write_text(adb_public_key(adb_key) + "\n")
         key_file.chmod(0o644)
         entry(key_file, "adb_keys", "none", "bind,ro,create=file")
+    if keylayout := wmandroid.stage_wayland_keylayout(rootfs, directory):
+        source, target = keylayout
+        entry(source, target, "none", "bind,ro,create=file")
     if intel_video:
         gpu_init = directory / "wmctl-gpu.rc"
         gpu_init.write_text("on early-init\n    export ANV_DEBUG video-decode,video-encode\n")

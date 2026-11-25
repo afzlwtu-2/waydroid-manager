@@ -654,6 +654,49 @@ class AdbKeyTests(unittest.TestCase):
             self.assertIn("HOME", env)
             self.assertEqual(env["ADB_VENDOR_KEYS"], "/tmp/vendor_key")
 
+    def test_write_container_config_strips_meta_keys_for_wayland_keyboard(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rootfs = root / "rootfs"
+            generic = rootfs / "system/usr/keylayout/Generic.kl"
+            generic.parent.mkdir(parents=True)
+            generic.write_text(
+                "key 2     1\n"
+                "key 125   META_LEFT\n"
+                "key 126   META_RIGHT\n"
+                "key 583   ASSIST\n"
+                "# key 125 keep comment\n"
+            )
+            lxc_dir = root / "lxc"
+            state_dir = root / "state"
+            state_dir.mkdir()
+            templates = root / "templates"
+            templates.mkdir()
+            for name in ("config_base", "config_3", "config_4"):
+                (templates / name).write_text("")
+            instance = wmruntime.Instance("wma", os.getuid())
+            network = wmruntime.Network(IPv4Network("192.168.233.0/24"), os.getuid())
+            with patch.object(wmruntime.Instance, "lxc", new_callable=PropertyMock, return_value=lxc_dir), \
+                    patch.object(wmruntime.Instance, "state", new_callable=PropertyMock, return_value=state_dir), \
+                    patch("wmruntime.WAYDROID_CONFIGS", templates), \
+                    patch("wmandroid.render_device", return_value=(None, None)):
+                wmruntime.write_container_config(
+                    instance, rootfs, root / "binder", "cgroup",
+                    800, 600, root / "wayland-0", None, None, network, IPv4Address("192.168.233.11"),
+                )
+            layout = lxc_dir / "wma" / "wayland_keyboard.kl"
+            self.assertEqual(layout.stat().st_mode & 0o777, 0o644)
+            content = layout.read_text()
+            self.assertIn("key 2     1\n", content)
+            self.assertIn("key 583   ASSIST\n", content)
+            self.assertIn("# key 125 keep comment\n", content)
+            self.assertNotIn("META_LEFT", content)
+            self.assertNotIn("META_RIGHT", content)
+            self.assertIn(
+                "system/usr/keylayout/wayland_keyboard.kl none bind,ro,create=file 0 0",
+                (lxc_dir / "wma" / "config").read_text(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
