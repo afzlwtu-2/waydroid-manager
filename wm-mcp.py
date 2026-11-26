@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 from typing import Literal
 
@@ -45,13 +44,47 @@ def command_text(output):
 
 
 def server_for(config, allowed_profile, testing_agent):
+    if allowed_profile is not None and testing_agent is not None:
+        raise ValueError("--profile and --testing cannot be combined")
+    if allowed_profile is None and not testing_agent:
+        raise ValueError("an agent name (--testing AGENT) or --profile is required")
+    if allowed_profile is not None and not allowed_profile:
+        raise ValueError("--profile requires a profile name")
+    agent_prefix = wmlease.agent_prefix(testing_agent) if testing_agent is not None else None
+
     state_gate = anyio.Lock()
     reservations: dict[str, int] = {}
     claiming: set[str] = set()
+    created_disposables: set[str] = set()
+    auto_deleted: set[str] = set()
     profile_locks: dict[str, anyio.Lock] = {}
 
     def profile_gate(profile):
         return profile_locks.setdefault(profile, anyio.Lock())
+
+    def require_agent_profile_name(profile):
+        if (not profile.startswith(agent_prefix)
+                or len(profile) <= len(agent_prefix)
+                or not any(ch.isalnum() for ch in profile[len(agent_prefix):])):
+            raise ToolError(
+                f"Profile name {profile!r} must start with your agent name prefix {agent_prefix!r} "
+                f"(for example, {agent_prefix}task)."
+            )
+
+    async def cleanup_unclaimed_disposables():
+        async with state_gate:
+            remaining = sorted(created_disposables)
+        for name in remaining:
+            async with profile_gate(name):
+                async with state_gate:
+                    if name in reservations or name not in created_disposables:
+                        continue
+                await wmctl("stop", name, timeout=50, check=False)
+                result = await wmctl("delete", "--testing-only", "--", name, timeout=130, check=False)
+                if result.returncode == 0:
+                    async with state_gate:
+                        created_disposables.discard(name)
+                        auto_deleted.add(name)
 
     @asynccontextmanager
     async def lifespan(_server):
@@ -60,20 +93,22 @@ def server_for(config, allowed_profile, testing_agent):
         finally:
             with anyio.CancelScope(shield=True):
                 await release(stop_required=False)
+                await cleanup_unclaimed_disposables()
 
     mcp = MCPServer(
         "Waydroid Manager",
         lifespan=lifespan,
         instructions=(
             f"Up to {MAX_TESTING_SESSIONS} test profiles can be claimed and used in parallel. "
-            "For a fresh Android instance, call waydroid_add_profile with your own profile name "
-            "and disposable=true. Pass that name to waydroid_claim and use its ADB serial. "
+            f"For a fresh Android instance, call waydroid_add_profile with a name starting with "
+            f"{agent_prefix!r} (for example, {agent_prefix}task) and disposable=true, then pass that "
+            "name to waydroid_claim and use its ADB serial. "
             "Call waydroid_release with the profile name (or omit it to release all claimed "
-            "profiles) when done, then waydroid_delete_profile with the same name to remove the "
-            "disposable instance and its data. Persistent testing profiles can also be claimed "
-            "and released."
+            "profiles) when done; session-created disposable profiles are stopped and deleted "
+            "automatically on release or server exit, or can be removed explicitly with "
+            "waydroid_delete_profile. Persistent testing profiles can also be claimed and released."
             if testing_agent else
-            "List managed profiles, then choose a profile for every Android action."
+            f"This server exposes only {allowed_profile!r}."
         ),
     )
 
@@ -107,7 +142,7 @@ def server_for(config, allowed_profile, testing_agent):
             async with state_gate:
                 fd = reservations.get(profile)
             if fd is None:
-                return None
+                return None, False
             try:
                 await wmctl("stop", profile, timeout=50, check=stop_required)
             except ToolError:
@@ -117,30 +152,43 @@ def server_for(config, allowed_profile, testing_agent):
                 current_fd = reservations.pop(profile, None)
                 if current_fd is not None:
                     os.close(current_fd)
-            return profile
+                should_delete = profile in created_disposables
+            deleted = False
+            if should_delete:
+                result = await wmctl("delete", "--testing-only", "--", profile,
+                                     timeout=130, check=stop_required)
+                if result.returncode == 0:
+                    async with state_gate:
+                        created_disposables.discard(profile)
+                        auto_deleted.add(profile)
+                    deleted = True
+            return profile, deleted
 
     async def release(profile=None, *, stop_required):
         if profile is not None:
             async with state_gate:
                 if profile not in reservations:
                     raise ToolError(f"{profile} is not reserved by this client.")
-            released = await release_one(profile, stop_required=stop_required)
-            return [released] if released else []
+            released, deleted = await release_one(profile, stop_required=stop_required)
+            return ([released] if released else []), ([released] if deleted else [])
         async with state_gate:
             targets = list(reservations)
         if not targets:
-            return []
+            return [], []
         released = []
+        deleted = []
         errors = []
 
         async def run_release(name):
             try:
-                result = await release_one(name, stop_required=stop_required)
+                result, was_deleted = await release_one(name, stop_required=stop_required)
             except ToolError as error:
                 errors.append(error)
             else:
                 if result is not None:
                     released.append(result)
+                    if was_deleted:
+                        deleted.append(result)
 
         async with anyio.create_task_group() as group:
             for name in targets:
@@ -149,7 +197,7 @@ def server_for(config, allowed_profile, testing_agent):
             if len(errors) == 1:
                 raise errors[0]
             raise ToolError("; ".join(str(error) for error in errors))
-        return released
+        return released, deleted
 
     async def adb(profile, *args, timeout=45):
         state = await wmctl("adb", profile, "get-state", timeout=10, check=False)
@@ -250,9 +298,15 @@ def server_for(config, allowed_profile, testing_agent):
 
         @mcp.tool()
         async def waydroid_release(profile: str | None = None) -> str:
-            """Stop and release one claimed test profile, or all claimed profiles when profile is omitted. Delete disposable profiles explicitly."""
-            released = await release(profile, stop_required=True)
-            return f"{', '.join(released)} released." if released else "No profile is reserved."
+            """Stop and release one claimed test profile, or all claimed profiles when profile is omitted. Auto-deletes session-created disposable profiles."""
+            released, deleted = await release(profile, stop_required=True)
+            if not released:
+                return "No profile is reserved."
+            if deleted == released:
+                return f"{', '.join(released)} released and deleted."
+            if deleted:
+                return f"{', '.join(released)} released ({', '.join(deleted)} deleted)."
+            return f"{', '.join(released)} released."
 
     @mcp.tool()
     async def waydroid_profile_action(profile: str, action: Literal["start", "stop", "restart"],
@@ -283,31 +337,51 @@ def server_for(config, allowed_profile, testing_agent):
         @mcp.tool()
         async def waydroid_add_profile(profile: str, width: int = 1280, height: int = 720,
                                        headless: bool = True, address: str | None = None,
-                                       testing: bool = False, disposable: bool = False) -> str:
-            """Create a named profile. Set disposable=true to allow deleting its data after release."""
+                                       testing: bool = True, disposable: bool = True) -> str:
+            """Create a disposable profile prefixed with your agent name. Auto-deleted on release or server exit."""
+            require_agent_profile_name(profile)
+            if not testing:
+                raise ToolError("Testing agents must create testing profiles (testing=true).")
+            if not disposable:
+                raise ToolError("Testing agents must create disposable profiles (disposable=true).")
             options = ["--width", str(width), "--height", str(height)]
             options.append("--headless" if headless else "--window")
             if address:
                 options.extend(("--address", address))
-            if testing_agent or testing:
-                options.append("--testing")
-            if disposable:
-                options.append("--disposable")
-            result = await wmctl("add", *options, "--", profile)
+            options.extend(("--testing", "--disposable"))
+            async with profile_gate(profile):
+                result = await wmctl("add", *options, "--", profile)
+                async with state_gate:
+                    created_disposables.add(profile)
+                    auto_deleted.discard(profile)
             return command_text(result.stdout)
 
         @mcp.tool()
         async def waydroid_rename_profile(profile: str, new_name: str) -> str:
-            """Rename an unreserved profile and preserve its Android data and endpoint."""
+            """Rename an unreserved agent-prefixed profile and preserve its Android data and endpoint."""
+            require_agent_profile_name(profile)
+            require_agent_profile_name(new_name)
             options = ("--testing-only",) if testing_agent else ()
             result = await wmctl("rename", *options, "--", profile, new_name)
+            async with state_gate:
+                if profile in created_disposables:
+                    created_disposables.discard(profile)
+                    created_disposables.add(new_name)
+                auto_deleted.discard(new_name)
             return command_text(result.stdout)
 
         @mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
         async def waydroid_delete_profile(profile: str) -> str:
             """Permanently delete a stopped, released disposable profile and its Android data."""
-            options = ("--testing-only",) if testing_agent else ()
-            result = await wmctl("delete", *options, "--", profile, timeout=130)
+            async with profile_gate(profile):
+                async with state_gate:
+                    if profile in auto_deleted:
+                        auto_deleted.discard(profile)
+                        return f"{profile} was already deleted on release."
+                options = ("--testing-only",) if testing_agent else ()
+                result = await wmctl("delete", *options, "--", profile, timeout=130)
+                async with state_gate:
+                    created_disposables.discard(profile)
             return command_text(result.stdout)
 
     @mcp.tool()
@@ -348,12 +422,17 @@ def server_for(config, allowed_profile, testing_agent):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="manager TOML file")
-    scope = parser.add_mutually_exclusive_group()
+    scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--profile", help="expose only this profile to the client")
     scope.add_argument("--testing", metavar="AGENT", help="reserve profiles from the testing pool")
     args = parser.parse_args()
-    if args.testing and not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", args.testing):
-        parser.error("--testing requires a short agent name")
+    if args.profile is not None and not args.profile:
+        parser.error("--profile requires a profile name")
+    if args.testing is not None:
+        try:
+            wmlease.agent_prefix(args.testing)
+        except ValueError as error:
+            parser.error(str(error))
     server_for(args.config, args.profile, args.testing).run(transport="stdio")
 
 

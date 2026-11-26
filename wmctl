@@ -556,7 +556,7 @@ def main():
     adb.add_argument("profile")
     adb.add_argument("arguments", nargs=argparse.REMAINDER)
     mcp = commands.add_parser("mcp", help="serve local MCP tools over stdio")
-    mcp_scope = mcp.add_mutually_exclusive_group()
+    mcp_scope = mcp.add_mutually_exclusive_group(required=True)
     mcp_scope.add_argument("--profile", help="expose a single named profile to this client")
     mcp_scope.add_argument("--testing", metavar="AGENT", help="claim profiles from the testing pool")
     args = parser.parse_args()
@@ -673,13 +673,17 @@ def main():
                 print(json.dumps(states))
             return 0
         if args.command == "mcp":
+            if args.profile is not None and not args.profile:
+                raise ValueError("--profile requires a profile name")
+            if args.testing is not None:
+                wmlease.agent_prefix(args.testing)
             uv = shutil.which("uv")
             if not uv:
                 raise ValueError("install uv to run the Waydroid Manager MCP server")
             command = [uv, "run", "--script", str(ROOT / "wm-mcp.py"), str(args.config.resolve())]
-            if name:
+            if name is not None:
                 command.extend(("--profile", name))
-            if args.testing:
+            if args.testing is not None:
                 command.extend(("--testing", args.testing))
             os.execv(uv, command)
 

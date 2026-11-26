@@ -451,6 +451,33 @@ class McpTests(unittest.TestCase):
                 name = command[4]
                 profiles[name]["state"] = "inactive"
                 return subprocess.CompletedProcess(command, 0, b"", b"")
+            if subcommand == "add":
+                name = command[-1]
+                index = len(profiles) + 1
+                profiles[name] = {
+                    "profile": name,
+                    "instance": f"inst{index}",
+                    "testing": "--testing" in command,
+                    "disposable": "--disposable" in command,
+                    "state": "inactive",
+                    "adb_target": f"192.168.233.{10 + index}:5555",
+                    "width": 1280,
+                    "height": 720,
+                    "headless": True,
+                }
+                return subprocess.CompletedProcess(command, 0, f"{name} added".encode(), b"")
+            if subcommand == "rename":
+                old_name, new_name = command[-2], command[-1]
+                entry = profiles.pop(old_name)
+                entry["profile"] = new_name
+                profiles[new_name] = entry
+                return subprocess.CompletedProcess(command, 0, f"{old_name} renamed to {new_name}.".encode(), b"")
+            if subcommand == "delete":
+                name = command[-1]
+                if name not in profiles:
+                    return subprocess.CompletedProcess(command, 2, b"", f"unknown profile {name!r}".encode())
+                profiles.pop(name)
+                return subprocess.CompletedProcess(command, 0, f"{name} deleted.".encode(), b"")
             if subcommand == "adb":
                 name = command[4]
                 if command[5:] == ["get-state"]:
@@ -579,6 +606,76 @@ class McpTests(unittest.TestCase):
 
         with patch.object(self.wm_mcp.anyio, "run_process", side_effect=fake_run):
             anyio.run(scenario)
+
+    def test_mcp_requires_agent_name_and_prefix_and_auto_cleans_disposables(self):
+        import anyio
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        unnamed = run(ROOT / "wmctl", "--config", self.config, "mcp")
+        self.assertEqual(unnamed.returncode, 2)
+        invalid_agent = run(ROOT / "wmctl", "--config", self.config, "mcp", "--testing", "123")
+        self.assertEqual(invalid_agent.returncode, 2)
+        with self.assertRaisesRegex(ValueError, "agent name"):
+            self.wm_mcp.server_for(self.config, None, None)
+        with self.assertRaisesRegex(ValueError, "agent name"):
+            self.wm_mcp.server_for(self.config, None, "")
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            self.wm_mcp.server_for(self.config, "p1", "agy")
+
+        profiles = self.sample_profiles(["p1", "pre-disp"], disposable=("pre-disp",))
+        fake_run, calls = self.make_fake_wmctl(profiles)
+        server = self.wm_mcp.server_for(self.config, None, "Agy")
+
+        async def scenario():
+            async with server._lowlevel_server.lifespan(server._lowlevel_server):
+                for bad_name in ("db-update-a", "agy", "agy-", "codex-task"):
+                    with self.assertRaisesRegex(ToolError, "agy-"):
+                        await server.call_tool("waydroid_add_profile", {"profile": bad_name})
+                with self.assertRaisesRegex(ToolError, "disposable=true"):
+                    await server.call_tool("waydroid_add_profile", {"profile": "agy-perm", "disposable": False})
+                with self.assertRaisesRegex(ToolError, "testing=true"):
+                    await server.call_tool("waydroid_add_profile", {"profile": "agy-nontest", "testing": False})
+
+                await server.call_tool("waydroid_add_profile", {"profile": "agy-one"})
+                with self.assertRaisesRegex(ToolError, "agy-"):
+                    await server.call_tool("waydroid_rename_profile", {"profile": "p1", "new_name": "agy-p1"})
+                with self.assertRaisesRegex(ToolError, "agy-"):
+                    await server.call_tool("waydroid_rename_profile", {"profile": "agy-one", "new_name": "no-prefix"})
+                await server.call_tool("waydroid_rename_profile", {"profile": "agy-one", "new_name": "agy-renamed"})
+
+                claimed = await server.call_tool("waydroid_claim", {"profile": "agy-renamed"})
+                self.assertEqual(claimed.structured_content["profile"], "agy-renamed")
+                released = await server.call_tool("waydroid_release", {"profile": "agy-renamed"})
+                self.assertEqual(released.content[0].text, "agy-renamed released and deleted.")
+                self.assertNotIn("agy-renamed", profiles)
+
+                # Explicit delete remains idempotent after release auto-cleanup.
+                explicit = await server.call_tool("waydroid_delete_profile", {"profile": "agy-renamed"})
+                self.assertIn("already deleted on release", explicit.content[0].text)
+
+                # Pre-existing disposable and persistent profiles are not auto-deleted on release.
+                await server.call_tool("waydroid_claim", {"profile": "p1"})
+                await server.call_tool("waydroid_claim", {"profile": "pre-disp"})
+                mixed = await server.call_tool("waydroid_release", {})
+                self.assertIn("released.", mixed.content[0].text)
+                self.assertIn("p1", profiles)
+                self.assertIn("pre-disp", profiles)
+
+                # Session-created disposables left claimed or unclaimed are deleted on server exit.
+                await server.call_tool("waydroid_add_profile", {"profile": "agy-claimed"})
+                await server.call_tool("waydroid_claim", {"profile": "agy-claimed"})
+                await server.call_tool("waydroid_add_profile", {"profile": "agy-unclaimed"})
+
+            self.assertNotIn("agy-claimed", profiles)
+            self.assertNotIn("agy-unclaimed", profiles)
+            self.assertIn("p1", profiles)
+            self.assertIn("pre-disp", profiles)
+
+        with patch.object(self.wm_mcp.anyio, "run_process", side_effect=fake_run):
+            anyio.run(scenario)
+        self.assertIn(("delete", "--testing-only", "--", "agy-renamed"), calls)
+        self.assertIn(("delete", "--testing-only", "--", "agy-claimed"), calls)
+        self.assertIn(("delete", "--testing-only", "--", "agy-unclaimed"), calls)
 
 
 class AdbKeyTests(unittest.TestCase):

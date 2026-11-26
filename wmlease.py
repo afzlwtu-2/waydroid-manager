@@ -4,6 +4,19 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
+import re
+
+AGENT_NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,29}")
+
+
+def agent_prefix(agent):
+    """Validate an agent name and return its normalized lowercase profile prefix."""
+    if not isinstance(agent, str) or not AGENT_NAME.fullmatch(agent):
+        raise ValueError("agent name must be 1–30 characters starting with a letter (letters, digits, '-' or '_')")
+    slug = re.sub(r"[^a-z0-9-]+", "-", agent.lower()).strip("-")
+    if not slug or not slug[0].isalpha():
+        raise ValueError("agent name must start with a letter")
+    return f"{slug}-"
 
 
 def lock_path(instance):

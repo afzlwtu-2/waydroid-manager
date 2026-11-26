@@ -180,21 +180,25 @@ Gamescope is required for headless mode and scrcpy for attaching a viewer.
 
 ## MCP for AI agents
 
-Run `./wmctl mcp` as a local stdio MCP server. It uses the official Python MCP
-SDK through [uv](https://docs.astral.sh/uv/). Configure an MCP client to launch
-it with the same Wayland environment and `PATH` as your desktop session.
-Lifecycle tools use noninteractive `sudo`, so the client needs the same
-authorization as an unattended `wmctl start`.
+Run `./wmctl mcp --testing AGENT_NAME` or `./wmctl mcp --profile PROFILE` as a
+local stdio MCP server. It uses the official Python MCP SDK through
+[uv](https://docs.astral.sh/uv/). Configure an MCP client to launch it with the
+same Wayland environment and `PATH` as your desktop session. Lifecycle tools use
+noninteractive `sudo`, so the client needs the same authorization as an
+unattended `wmctl start`.
 
-Register `wmctl mcp --testing AGENT_NAME` for shared Android testing. Up to five
-test profiles can be claimed and used concurrently by the same client.
-For a fresh instance, call `waydroid_add_profile` with a task-specific
-`profile` name and `disposable: true`, then pass that name to
-`waydroid_claim`. Use its returned serial explicitly for ADB and Flutter.
-When a profile is no longer needed, call `waydroid_release` with its `profile`
-name (or omit `profile` to release all claimed profiles) and then
-`waydroid_delete_profile` with the same name. Reload an already-running
-MCP connection to discover the new tool.
+Register `wmctl mcp --testing AGENT_NAME` for shared Android testing; unnamed MCP
+servers without `--testing` or `--profile` are rejected. Up to five test
+profiles can be claimed and used concurrently by the same client.
+For a fresh instance, call `waydroid_add_profile` with a profile name starting
+with `<agent>-` (for example, `codex-build-test`) and `disposable: true`, then
+pass that name to `waydroid_claim`. Use its returned serial explicitly for ADB
+and Flutter. When a profile is no longer needed, call `waydroid_release` with
+its `profile` name (or omit `profile` to release all claimed profiles).
+Disposable profiles created during the MCP session are automatically stopped and
+deleted on `waydroid_release` and on MCP server exit (or can be deleted
+explicitly with `waydroid_delete_profile`). Reload an already-running MCP
+connection to discover the new tool.
 
 An unnamed `waydroid_claim` selects an available persistent testing profile.
 `waydroid_profiles` shows availability, reservations, and disposable status.
@@ -206,9 +210,10 @@ Set `volume` from 0 to 100 on a claim, start or restart. Use
 `waydroid_volume` to read or change the running profile's Android media level.
 Use 0 to mute.
 
-Use `waydroid_add_profile` to create a named test profile and pass its name
-to `waydroid_claim` when that profile is needed. `waydroid_rename_profile`
-renames a profile after its reservation has been released.
+Use `waydroid_add_profile` to create a disposable `<agent>-*` test profile and
+pass its name to `waydroid_claim` when that profile is needed.
+`waydroid_rename_profile` renames an unreserved `<agent>-*` profile after its
+reservation has been released.
 
 Example client configuration for an agent assigned to one instance.
 
@@ -223,11 +228,11 @@ Example client configuration for an agent assigned to one instance.
 }
 ```
 
-Leave out `--profile` to expose all profiles and profile creation in the
-selected configuration. Use `waydroid_profile_action` with `start`, `stop`,
-or `restart`. Set `headless: true` to select headless mode for a start or
-restart. The server also offers Android shell commands, PNG screenshots
-and APK installation. Use `android_shell` with
-`input` or `am` to interact with Android apps. Set `adb_public_key` for
-unattended access and set the client's tool timeout to at least 305 seconds
-for cold boots.
+Use `--testing AGENT_NAME` instead of `--profile` to expose the shared testing
+pool and `<agent>-*` disposable profile creation in the selected configuration.
+Use `waydroid_profile_action` with `start`, `stop`, or `restart`. Set
+`headless: true` to select headless mode for a start or restart. The server also
+offers Android shell commands, PNG screenshots and APK installation. Use
+`android_shell` with `input` or `am` to interact with Android apps. Set
+`adb_public_key` for unattended access and set the client's tool timeout to at
+least 305 seconds for cold boots.
