@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -997,6 +998,27 @@ class DashboardTests(unittest.TestCase):
                                      "POST", "{}"), 400)
             self.assertEqual(request("/api/profiles/phone/stop", {**host, **token, "Content-Type": "application/json"},
                                      "POST", "{}"), 202)
+            with TemporaryDirectory() as temporary:
+                state = Path(temporary) / "ui.json"
+                config = str(self.dashboard.config)
+                live = f"http://127.0.0.1:{port}/?token={self.dashboard.token}"
+                with patch("wmui.state_file", return_value=state):
+                    # A live server answering with the recorded token is reused.
+                    state.write_text(json.dumps({"pid": 1, "url": live, "config": config}))
+                    self.assertEqual(self.wmui.running_instance(self.dashboard.config), live)
+                    # A stale file whose PID exists but whose server is gone, or answers with another
+                    # token, must not block a new launch.
+                    state.write_text(json.dumps({"pid": os.getpid(), "config": config,
+                                                 "url": f"http://127.0.0.1:{port}/?token=stale"}))
+                    self.assertIsNone(self.wmui.running_instance(self.dashboard.config))
+                    with socket.socket() as probe:
+                        probe.bind(("127.0.0.1", 0))
+                        closed = probe.getsockname()[1]
+                    state.write_text(json.dumps({"pid": os.getpid(), "config": config,
+                                                 "url": f"http://127.0.0.1:{closed}/?token=x"}))
+                    self.assertIsNone(self.wmui.running_instance(self.dashboard.config))
+                    state.write_text(json.dumps({"pid": 1, "url": live, "config": "/other.toml"}))
+                    self.assertIsNone(self.wmui.running_instance(self.dashboard.config))
         finally:
             server.shutdown()
             server.server_close()

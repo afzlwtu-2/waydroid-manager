@@ -7,6 +7,7 @@ without privileges.
 """
 
 from collections import deque
+import http.client
 import ipaddress
 import json
 import os
@@ -186,9 +187,9 @@ class Dashboard:
             if time.monotonic() - self.last_seen < 60 or not self.status:
                 try:
                     self.refresh_status()
-                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                except Exception as error:  # noqa: BLE001 - keep refreshing after unexpected output
                     with self.lock:
-                        self.status_error = str(error)
+                        self.status_error = str(error) or type(error).__name__
             self.refresh_now.wait(STATUS_SECONDS)
             self.refresh_now.clear()
 
@@ -446,7 +447,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         parts = url.path.split("/")[2:]
         try:
-            if parts == ["state"]:
+            if parts == ["ping"]:
+                self.send(200, {"ok": True})
+            elif parts == ["state"]:
                 self.send(200, self.dashboard.snapshot())
             elif parts == ["doctor"]:
                 result = self.dashboard.wmctl("doctor", timeout=60)
@@ -517,13 +520,25 @@ def open_window(url, mode):
 
 
 def running_instance(config):
+    """Return the URL of a live dashboard for this config, checked by asking the server itself.
+
+    The state file can outlive its server (SIGKILL, a crash) and its PID can be reused, so only a
+    token-authenticated answer from the recorded port counts as running.
+    """
     try:
         info = json.loads(state_file().read_text())
-        os.kill(info["pid"], 0)
         if info.get("config") != str(config):
             return None
-        return info["url"]
-    except (OSError, ValueError, KeyError, TypeError):
+        url = urlparse(info["url"])
+        token = parse_qs(url.query)["token"][0]
+        connection = http.client.HTTPConnection(url.hostname, url.port, timeout=2)
+        try:
+            connection.request("GET", "/api/ping", headers={"X-Token": token})
+            alive = connection.getresponse().status == 200
+        finally:
+            connection.close()
+        return info["url"] if alive else None
+    except (OSError, ValueError, KeyError, TypeError, IndexError, http.client.HTTPException):
         return None
 
 
@@ -556,7 +571,9 @@ def serve(config, port=0, window="app", idle_exit=IDLE_EXIT):
                 os.kill(os.getpid(), signal.SIGTERM)
 
     threading.Thread(target=idle_watch, daemon=True).start()
-    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    # Closing the launching terminal sends SIGHUP; both signals should clean up the state file.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print(f"Waydroid Manager UI: {url}", flush=True)
     open_window(url, window)
     try:
