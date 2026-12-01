@@ -415,6 +415,85 @@ def install_agent_guard(system):
         print("The system PATH guard is installed in /usr/local/bin")
 
 
+AUTOSTART_TEMPLATE = "wmctl@.service"
+AUTOSTART_TARGETS = ("default.target", "graphical-session.target")
+
+
+def autostart_directory():
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "systemd/user"
+
+
+def autostart_unit(config):
+    # Escape the fixed argv for unit syntax, then append the unescaped %i specifier.
+    command = runtime.systemd_command([ROOT / "wmctl", "--config", config.resolve()])
+    path = runtime.systemd_command([f"PATH={os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"])
+    return f"""\
+# Managed by wmctl enable/disable. Regenerated on every enable.
+[Unit]
+Description=Waydroid Manager profile %i
+Documentation=https://github.com/afzlwtu-2/waydroid-manager
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment={path}
+TimeoutStartSec=330
+TimeoutStopSec=60
+ExecStart={command} start %i
+ExecStop={command} stop %i
+"""
+
+
+def autostart_link(profile, target):
+    return autostart_directory() / f"{target}.wants" / f"wmctl@{profile}.service"
+
+
+def systemctl_user(*args):
+    runtime.run("systemctl", "--user", *args, timeout=340)
+
+
+def enable_autostart(config, profile, now):
+    directory = autostart_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    unit = directory / AUTOSTART_TEMPLATE
+    temporary = unit.with_name(f".{unit.name}.tmp")
+    temporary.write_text(autostart_unit(config))
+    temporary.replace(unit)
+    # Headless profiles start with the user manager. Windows need the desktop session.
+    target = AUTOSTART_TARGETS[0] if profile.headless else AUTOSTART_TARGETS[1]
+    for name in AUTOSTART_TARGETS:
+        link = autostart_link(profile.name, name)
+        if name != target:
+            link.unlink(missing_ok=True)
+        elif not link.is_symlink():
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(Path("..") / AUTOSTART_TEMPLATE)
+    systemctl_user("daemon-reload")
+    if now:
+        systemctl_user("start", f"wmctl@{profile.name}.service")
+    return target
+
+
+def disable_autostart(profile, now):
+    removed = False
+    for name in AUTOSTART_TARGETS:
+        link = autostart_link(profile, name)
+        if link.is_symlink():
+            link.unlink()
+            removed = True
+    if (autostart_directory() / AUTOSTART_TEMPLATE).exists():
+        systemctl_user("daemon-reload")
+        if now:
+            systemctl_user("stop", f"wmctl@{profile}.service")
+    return removed
+
+
+def autostart_target(profile):
+    return next((name for name in AUTOSTART_TARGETS if autostart_link(profile, name).is_symlink()), None)
+
+
 def adb_environment(instance):
     env = os.environ.copy()
     if "ADB_SERVER_SOCKET" not in env and instance.adb_socket.is_socket():
@@ -545,6 +624,12 @@ def main():
                        help="set a level from 0 to 100")
     audio.add_argument("--mute", action="store_true",
                        help="set Android media volume to zero")
+    enable = commands.add_parser("enable", help="start a profile automatically with a systemd user unit")
+    enable.add_argument("profile")
+    enable.add_argument("--now", action="store_true", help="also start the profile through systemd")
+    disable = commands.add_parser("disable", help="remove a profile's systemd autostart")
+    disable.add_argument("profile")
+    disable.add_argument("--now", action="store_true", help="also stop the profile through systemd")
     guard = commands.add_parser("install-agent-guard",
                                 help="install commands that direct agents to wmctl")
     guard.add_argument("--system", action="store_true",
@@ -577,12 +662,17 @@ def main():
             if os.getuid() == 0:
                 raise ValueError("run wmctl as your desktop user")
             rename_profile(args.config, args.profile, args.new_name, args.testing_only)
+            target = autostart_target(args.profile)
+            if target:
+                disable_autostart(args.profile, False)
+                enable_autostart(args.config, load_profiles(args.config)[1][args.new_name], False)
             print(f"{args.profile} renamed to {args.new_name}.")
             return 0
         if args.command == "delete":
             if os.getuid() == 0:
                 raise ValueError("run wmctl as your desktop user")
             delete_profile(args.config, args.profile, args.testing_only)
+            disable_autostart(args.profile, False)
             print(f"{args.profile} and its Android data deleted.")
             return 0
         if args.command in ("start", "restart", "stop"):
@@ -593,6 +683,14 @@ def main():
                     runtime.stop(profile.backend)
                 else:
                     start_profile(args, images, profile)
+            return 0
+        if args.command == "disable":
+            if os.getuid() == 0:
+                raise ValueError("run wmctl as your desktop user")
+            if not PROFILE_NAME.fullmatch(args.profile):
+                raise ValueError(f"invalid profile name {args.profile!r}")
+            removed = disable_autostart(args.profile, args.now)
+            print(f"{args.profile} autostart {'disabled' if removed else 'was not enabled'}.")
             return 0
         images, profiles = load_profiles(args.config)
         name = getattr(args, "profile", None)
@@ -609,6 +707,10 @@ def main():
             return 0 if all(passed for passed, _ in checks) else 1
         if os.getuid() == 0:
             raise ValueError("run wmctl as your desktop user")
+        if args.command == "enable":
+            target = enable_autostart(args.config, profiles[name], args.now)
+            print(f"{name} starts with {target} through wmctl@{name}.service.")
+            return 0
         if args.command == "status":
             states = []
             for profile in selected:
@@ -649,6 +751,7 @@ def main():
                                    "orientation": orientation, "rotation": rotation,
                                    "display_source": display_source,
                                    "volume_percent": percent, "muted": muted,
+                                   "autostart": autostart_target(profile.name),
                                    "headless": (profile.backend.runtime / "wayland").is_dir()
                                    if active == "active" else profile.headless})
                 else:
@@ -660,6 +763,8 @@ def main():
                                        f"in use ({reserved_by})" if reserved_by else "in use")
                     if profile.disposable:
                         slot += "\tdisposable"
+                    if autostart_target(profile.name):
+                        slot += "\tautostart"
                     display = f"{width}x{height} {orientation}" if height else "display unavailable"
                     if display_source != "android":
                         display += f" ({display_source})"

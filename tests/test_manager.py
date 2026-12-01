@@ -101,6 +101,47 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(profile["instance"], "wmhome")
             self.assertEqual(profile["adb_target"], "192.168.233.10:5555")
 
+    @unittest.skipIf(os.getuid() == 0, "autostart is a desktop-user command")
+    def test_enable_and_disable_manage_systemd_user_autostart(self):
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            config = directory / "profiles.toml"
+            config.write_text((ROOT / "profiles.toml").read_text())
+            calls = directory / "calls"
+            stub = directory / "systemctl"
+            stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {calls}\n")
+            stub.chmod(0o755)
+            env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}",
+                       XDG_CONFIG_HOME=str(directory / "config"))
+            units = directory / "config/systemd/user"
+
+            enabled = run(ROOT / "wmctl", "--config", config, "enable", "agent-2", "--now", env=env)
+            self.assertEqual(enabled.returncode, 0, enabled.stderr)
+            link = units / "default.target.wants/wmctl@agent-2.service"
+            self.assertEqual(os.readlink(link), "../wmctl@.service")
+            unit = (units / "wmctl@.service").read_text()
+            self.assertIn(f'ExecStart="{ROOT / "wmctl"}" "--config" "{config}" start %i', unit)
+            self.assertIn("ExecStop=", unit)
+            self.assertIn("Type=oneshot", unit)
+            window = run(ROOT / "wmctl", "--config", config, "enable", "rok", env=env)
+            self.assertEqual(window.returncode, 0, window.stderr)
+            self.assertTrue((units / "graphical-session.target.wants/wmctl@rok.service").is_symlink())
+            self.assertEqual(calls.read_text().splitlines(),
+                             ["--user daemon-reload", "--user start wmctl@agent-2.service",
+                              "--user daemon-reload"])
+
+            renamed = run(ROOT / "wmctl", "--config", config, "rename", "agent-2", "worker", env=env)
+            self.assertEqual(renamed.returncode, 0, renamed.stderr)
+            self.assertFalse(os.path.lexists(link))
+            self.assertTrue((units / "default.target.wants/wmctl@worker.service").is_symlink())
+
+            disabled = run(ROOT / "wmctl", "--config", config, "disable", "worker", "--now", env=env)
+            self.assertEqual(disabled.returncode, 0, disabled.stderr)
+            self.assertFalse(os.path.lexists(units / "default.target.wants/wmctl@worker.service"))
+            self.assertEqual(calls.read_text().splitlines()[-1], "--user stop wmctl@worker.service")
+            invalid = run(ROOT / "wmctl", "--config", config, "disable", "../x", env=env)
+            self.assertNotEqual(invalid.returncode, 0)
+
     def test_rejects_invalid_shared_network_addresses_and_reserved_name(self):
         config = (ROOT / "profiles.toml").read_text().split("[profiles.rok]", 1)[0]
         invalid = [
