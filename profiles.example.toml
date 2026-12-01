@@ -1,0 +1,28 @@
+# Waydroid Manager profiles. Edit this file or use `wmctl add`, `rename` and `delete`.
+# Each profile needs a unique `instance` ID (1-6 lowercase letters/digits, starting
+# with a letter) and a unique guest address on the shared subnet (.4 to .254).
+
+# Read-only Android images created by `sudo waydroid init`.
+[images]
+directory = "/var/lib/waydroid/images"
+
+# Private /24 shared by every managed profile. wmctl creates the bridge, DHCP and NAT.
+[network]
+subnet = "192.168.233.0/24"
+
+# A headless phone. Attach a viewer with `wmctl attach phone`.
+[profiles.phone]
+instance = "wmph"
+address = "192.168.233.10/24"
+width = 720
+height = 1280
+headless = true
+testing = true            # AI agents using `wmctl mcp --testing` may claim it
+
+# A tablet in a native Wayland window.
+[profiles.tablet]
+instance = "wmtab"
+address = "192.168.233.11/24"
+width = 1280
+height = 800
+headless = false

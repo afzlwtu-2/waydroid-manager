@@ -15,6 +15,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import wmandroid
@@ -356,8 +357,10 @@ def check_host(images, profiles):
     checks.append((binder, "kernel Binder filesystem"))
     checks.append((Path("/sys/fs/cgroup/cgroup.controllers").is_file(), "cgroup v2"))
     checks.append((Path("/dev/net/tun").is_char_device(), "TAP device /dev/net/tun"))
-    checks.extend((shutil.which(command) is not None, command)
-                  for command in ("sudo", *runtime.DEPENDENCIES))
+    checks.extend((shutil.which(command) is not None, command) for command in runtime.DEPENDENCIES)
+    mode = next(runtime.escalation_modes(), None)
+    checks.append((mode is not None, f"privileged helper via {mode[1]}" if mode else
+                   "privileged helper: install sudo or pkexec, or run the installer"))
     for filename in ("config_base", "config_3", "config_4", "waydroid.seccomp"):
         path = runtime.WAYDROID_CONFIGS / filename
         checks.append((path.is_file(), f"Waydroid template {path}"))
@@ -413,6 +416,27 @@ def install_agent_guard(system):
     if system:
         runtime.install_system_agent_guard()
         print("The system PATH guard is installed in /usr/local/bin")
+
+
+def user_config():
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "waydroid-manager/profiles.toml"
+
+
+def default_config():
+    # WMCTL_CONFIG, then a checkout's own profiles.toml, then the per-user config.
+    if os.environ.get("WMCTL_CONFIG"):
+        return Path(os.environ["WMCTL_CONFIG"]).expanduser()
+    bundled = ROOT / "profiles.toml"
+    return bundled if bundled.is_file() else user_config()
+
+
+def seed_config(path):
+    # A system install ships only the example. Copy it on first use so add/rename can edit it.
+    if path == user_config() and not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "profiles.example.toml", path)
+        print(f"Created {path} from the example profiles.", file=sys.stderr)
 
 
 AUTOSTART_TEMPLATE = "wmctl@.service"
@@ -511,8 +535,7 @@ if [ "$(getprop waydroid.active_apps)" != Waydroid ]; then
     cmd statusbar collapse
 fi
 """
-    runtime.run(*runtime.sudo_command(),
-                *instance.lxc_command("attach", "--clear-env", "--", "/system/bin/sh", "-c", shell))
+    runtime.privileged("exec", instance.name, "sh", "-c", shell)
 
 
 def audio_percent(value):
@@ -544,7 +567,7 @@ def start_profile(args, images, profile):
         width, height = max(width, height), min(width, height)
     display = None if profile.headless else runtime.wayland_socket()
     for passed, detail in check_host(images, [replace(profile, width=width, height=height)]):
-        if not passed:
+        if passed is False:
             raise ValueError(f"preflight failed: {detail}")
     if args.command == "restart":
         runtime.stop(backend)
@@ -560,7 +583,7 @@ def start_profile(args, images, profile):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "profiles.toml")
+    parser.add_argument("--config", type=Path, default=default_config())
     commands = parser.add_subparsers(dest="command", required=True)
     plan = commands.add_parser("plan", help="show requested runtime settings without applying them")
     plan.add_argument("profile", nargs="?")
@@ -646,6 +669,8 @@ def main():
     mcp_scope.add_argument("--testing", metavar="AGENT", help="claim profiles from the testing pool")
     args = parser.parse_args()
     try:
+        if os.getuid() != 0:
+            seed_config(args.config)
         if args.command == "install-agent-guard":
             if os.getuid() == 0:
                 raise ValueError("run wmctl as your desktop user")
@@ -795,8 +820,7 @@ def main():
         profile = profiles[name]
         backend = profile.backend
         if args.command == "logs":
-            return subprocess.call([*runtime.sudo_command(), "journalctl", "--no-pager", "-n", "200",
-                                    "-u", backend.unit])
+            return subprocess.call([*runtime.escalation(), runtime.HELPER, "logs", backend.name])
         elif args.command == "volume":
             active, _, _ = runtime.systemd_status(backend)
             if active != "active":

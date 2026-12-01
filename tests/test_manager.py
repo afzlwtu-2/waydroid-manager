@@ -836,5 +836,73 @@ class AdbKeyTests(unittest.TestCase):
             )
 
 
+class HelperTests(unittest.TestCase):
+    def request(self, **changes):
+        base = {"instance": "wma", "disposable": False, "images": "/var/lib/waydroid/images",
+                "address": "192.168.233.11/24", "width": 480, "height": 800, "display": "",
+                "adb_key": "", "adb_binary": "", "adb_vendor_keys": "", "magisk": True,
+                "compositor": "/usr/bin/true", "imported_stock": False, "media_percent": None}
+        return base | changes
+
+    def test_start_request_validation_rejects_unsafe_values(self):
+        with patch("wmruntime.require_images"):
+            result = wmruntime.validate_start_request(1000, self.request())
+            self.assertEqual(str(result["address"]), "192.168.233.11/24")
+            for changes in ({"instance": "../x"}, {"address": "8.8.8.0/24"},
+                            {"address": "192.168.233.1/24"}, {"address": "10.0.0.5/16"},
+                            {"width": 0}, {"height": "720"}, {"media_percent": 101},
+                            {"disposable": True}, {"compositor": "relative/gamescope"},
+                            {"compositor": "", "display": ""}, {"adb_vendor_keys": "a\nb"},
+                            {"magisk": "yes"}):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    wmruntime.validate_start_request(1000, self.request(**changes))
+            with self.assertRaises(ValueError):
+                wmruntime.validate_start_request(1000, self.request() | {"extra": 1})
+
+    def test_start_request_rejects_files_the_caller_cannot_read_and_user_images(self):
+        with TemporaryDirectory() as temporary:
+            private = Path(temporary) / "key.pub"
+            private.write_text("x")
+            private.chmod(0o600)
+            with patch("wmruntime.require_images"), self.assertRaises(ValueError):
+                wmruntime.validate_start_request(os.getuid() + 1, self.request(adb_key=str(private)))
+            images = Path(temporary) / "images"
+            images.mkdir()
+            with self.assertRaises(ValueError):
+                wmruntime.require_images(images)
+
+    def test_helper_requires_root_and_takes_the_caller_from_sudo_or_pkexec(self):
+        with patch("os.geteuid", return_value=1000), self.assertRaises(ValueError):
+            wmruntime.helper_main(["stop", "wma"])
+        with patch.dict(os.environ, {"SUDO_UID": "1000"}, clear=True):
+            self.assertEqual(wmruntime.caller_uid(), 1000)
+        with patch.dict(os.environ, {"PKEXEC_UID": "1001"}, clear=True):
+            self.assertEqual(wmruntime.caller_uid(), 1001)
+        with patch.dict(os.environ, {"SUDO_UID": "0"}, clear=True), self.assertRaises(ValueError):
+            wmruntime.caller_uid()
+        with patch("os.geteuid", return_value=0), \
+                patch.dict(os.environ, {"SUDO_UID": str(os.getuid())}, clear=True):
+            for argv in (["stop", "../x"], ["exec", "wma", "../../bin/sh"], ["mount", "wma"]):
+                with self.subTest(argv=argv), self.assertRaises(ValueError):
+                    wmruntime.helper_main(argv)
+
+    def test_escalation_prefers_passwordless_rules_then_interactive_prompts(self):
+        which = {"sudo": "/usr/bin/sudo", "pkexec": "/usr/bin/pkexec"}.get
+        with patch("shutil.which", side_effect=which), patch("sys.stdin") as stdin:
+            stdin.isatty.return_value = False
+            with patch("wmruntime.sudo_allows_helper", return_value=True):
+                self.assertEqual(next(wmruntime.escalation_modes())[0], ["/usr/bin/sudo", "-n", "--"])
+            with patch("wmruntime.sudo_allows_helper", return_value=False), \
+                    patch("wmruntime.root_owned", return_value=True), \
+                    patch.object(Path, "is_file", return_value=True):
+                self.assertEqual(next(wmruntime.escalation_modes())[0], ["/usr/bin/pkexec"])
+            stdin.isatty.return_value = True
+            with patch("wmruntime.sudo_allows_helper", return_value=False), \
+                    patch("wmruntime.root_owned", return_value=False):
+                self.assertEqual(next(wmruntime.escalation_modes())[0], ["/usr/bin/sudo", "--"])
+        with patch("shutil.which", return_value=None):
+            self.assertIsNone(next(wmruntime.escalation_modes(), None))
+
+
 if __name__ == "__main__":
     unittest.main()

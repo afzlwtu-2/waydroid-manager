@@ -35,6 +35,11 @@ BINDER_DEVICES = ("binder", "hwbinder", "vndbinder")
 BOOT_TIMEOUT = 130
 START_TIMEOUT = 255
 DISPOSABLE_INSTANCE = re.compile(r"wd[0-9a-f]{4}")
+INSTANCE_NAME = re.compile(r"[a-z][a-z0-9]{0,5}")
+HELPER = Path(__file__).resolve().with_name("wmctl-helper")
+POLKIT_POLICY = Path("/usr/share/polkit-1/actions/io.github.afzlwtu2.waydroid-manager.policy")
+PRIVATE_NETWORKS = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+MAGISK_INIT = wmandroid.MAGISK_INIT
 
 
 @dataclass(frozen=True)
@@ -131,8 +136,57 @@ def run(*args, timeout=12, **kwargs):
     return subprocess.run(args, timeout=timeout, check=True, text=True, **kwargs)
 
 
-def sudo_command():
-    return ["sudo", "--"] if sys.stdin.isatty() else ["sudo", "-n", "--"]
+def root_owned(path):
+    # The helper's code and every parent directory must be immutable to the caller.
+    try:
+        for entry in (path, *path.parents):
+            info = entry.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def sudo_allows_helper(sudo):
+    try:
+        return subprocess.run([sudo, "-n", "-l", "--", str(HELPER)], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=12).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def escalation_modes():
+    """Return (prefix, description) candidates in preference order."""
+    sudo, pkexec = shutil.which("sudo"), shutil.which("pkexec")
+    interactive = sys.stdin.isatty()
+    if sudo and sudo_allows_helper(sudo):
+        yield ([sudo, "--"] if interactive else [sudo, "-n", "--"]), "sudo rule (no password)"
+    if pkexec and POLKIT_POLICY.is_file() and root_owned(HELPER):
+        yield [pkexec], "polkit rule"
+    if sudo and interactive:
+        yield [sudo, "--"], "sudo (asks for your password)"
+    if pkexec:
+        yield [pkexec], "pkexec (asks for your password)"
+
+
+_escalation = None
+
+
+def escalation():
+    global _escalation
+    if _escalation is None:
+        mode = next(escalation_modes(), None)
+        if mode is None:
+            raise ValueError("wmctl needs sudo or pkexec for privileged steps. Install it with the "
+                             "Waydroid Manager installer to authorize them without a password")
+        _escalation = mode[0]
+    return _escalation
+
+
+def privileged(*args, timeout=12, **kwargs):
+    """Run one wmctl-helper operation as root for the calling user."""
+    return run(*escalation(), HELPER, *map(str, args), timeout=timeout, **kwargs)
 
 
 def output(*args, timeout=12):
@@ -197,9 +251,29 @@ def start(instance, images, address, width, height, display, adb_key, magisk, im
     active, _, _ = systemd_status(instance)
     if active != "inactive":
         raise RuntimeError(f"{instance.name} is {active}; stop it before starting again")
-    worker = Path(__file__).resolve()
     adb = shutil.which("adb")
     compositor = shutil.which("gamescope") if display is None else None
+    request = {
+        "instance": instance.name, "disposable": instance.disposable, "images": str(images),
+        "address": str(address), "width": width, "height": height,
+        "display": str(display or ""), "adb_key": str(adb_key or ""),
+        "adb_binary": str(Path(adb).resolve()) if adb else "",
+        "adb_vendor_keys": os.environ.get("ADB_VENDOR_KEYS", ""),
+        "magisk": bool(magisk), "compositor": str(Path(compositor).resolve()) if compositor else "",
+        "imported_stock": imported_stock, "media_percent": media_percent,
+    }
+    privileged("start", instance.name, json.dumps(request), timeout=START_TIMEOUT)
+
+
+def launch(uid, request):
+    """Root side of start: validate a request and start the profile's system service."""
+    r = validate_start_request(uid, request)
+    instance = Instance(r["instance"], uid, r["disposable"])
+    active, _, _ = systemd_status(instance)
+    if active != "inactive":
+        raise RuntimeError(f"{instance.name} is {active}; stop it before starting again")
+    address = r["address"]
+    worker = Path(__file__).resolve()
     command = [Path(sys.executable).resolve(), worker, instance.name, str(instance.uid)]
     properties = (
         f"RuntimeDirectory={instance.unit_base}",
@@ -213,29 +287,97 @@ def start(instance, images, address, width, height, display, adb_key, magisk, im
         "TimeoutStopSec=25",
         f"ExecStopPost={systemd_command([*command, 'cleanup', address.network])}",
     )
-    run(*sudo_command(), "systemd-run", "--unit", instance.unit, "--description", instance.tag,
+    run("systemd-run", "--unit", instance.unit, "--description", instance.tag,
         "--service-type=notify", "--collect", "--expand-environment=false",
         *(f"--property={entry}" for entry in properties),
-        *command, "serve", images, str(address), str(width), str(height), display or "", adb_key or "",
-        Path(adb).resolve() if adb else "", os.environ.get("ADB_VENDOR_KEYS", ""), magisk or "",
-        Path(compositor).resolve() if compositor else "", "yes" if imported_stock else "no",
-        "" if media_percent is None else str(media_percent),
+        *command, "serve", r["images"], str(address), str(r["width"]), str(r["height"]),
+        r["display"], r["adb_key"], r["adb_binary"], r["adb_vendor_keys"],
+        MAGISK_INIT if r["magisk"] else "", r["compositor"],
+        "yes" if r["imported_stock"] else "no",
+        "" if r["media_percent"] is None else str(r["media_percent"]),
         *(('disposable',) if instance.disposable else ()),
         timeout=START_TIMEOUT)
+
+
+def require_images(images):
+    if not images.is_absolute() or not images.is_dir() or not root_owned(images):
+        raise ValueError(f"images must be a root-owned directory that only root can write: {images}")
+    for name in IMAGE_FILES:
+        image = images / name
+        info = image.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError(f"expected a root-owned image file: {image}")
+
+
+def require_readable_by(path, uid):
+    # Root reads this for the caller, so only accept files the caller could read.
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or not (info.st_uid == uid or info.st_mode & 0o004):
+        raise ValueError(f"expected a file owned by UID {uid} or readable by everyone: {path}")
+
+
+def require_executable(value):
+    path = Path(value)
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"expected an absolute executable path: {value}")
+
+
+def validate_start_request(uid, request):
+    expected = {"instance", "disposable", "images", "address", "width", "height", "display", "adb_key",
+                "adb_binary", "adb_vendor_keys", "magisk", "compositor", "imported_stock",
+                "media_percent"}
+    if not isinstance(request, dict) or set(request) != expected:
+        raise ValueError("malformed start request")
+    r = dict(request)
+    if not isinstance(r["instance"], str) or not INSTANCE_NAME.fullmatch(r["instance"]):
+        raise ValueError("invalid instance name")
+    for key in ("disposable", "magisk", "imported_stock"):
+        if type(r[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+    if r["disposable"] and (not DISPOSABLE_INSTANCE.fullmatch(r["instance"]) or r["imported_stock"]):
+        raise ValueError("invalid disposable instance")
+    for key in ("images", "display", "adb_key", "adb_binary", "adb_vendor_keys", "compositor", "address"):
+        if not isinstance(r[key], str) or any(char in r[key] for char in "\0\r\n"):
+            raise ValueError(f"invalid {key}")
+    for key in ("width", "height"):
+        if type(r[key]) is not int or not 1 <= r[key] <= 9999:
+            raise ValueError(f"{key} must be an integer from 1 to 9999")
+    if r["media_percent"] is not None and (type(r["media_percent"]) is not int
+                                           or not 0 <= r["media_percent"] <= 100):
+        raise ValueError("media_percent must be from 0 to 100")
+    address = IPv4Interface(r["address"])
+    network = address.network
+    if (network.prefixlen != 24 or not any(network.subnet_of(block) for block in PRIVATE_NETWORKS)
+            or not 4 <= int(address.ip) - int(network.network_address) <= 254):
+        raise ValueError("address must be .4 to .254 on a private IPv4 /24")
+    r["address"] = address
+    require_images(Path(r["images"]))
+    if bool(r["display"]) == bool(r["compositor"]):
+        raise ValueError("expected either a Wayland display or a headless compositor")
+    if r["display"]:
+        validate_socket(Path(r["display"]), uid)
+    if r["compositor"]:
+        require_executable(r["compositor"])
+    if r["adb_binary"]:
+        require_executable(r["adb_binary"])
+    if r["adb_key"]:
+        require_readable_by(Path(r["adb_key"]), uid)
+        adb_public_key(Path(r["adb_key"]))
+    if r["imported_stock"] and r["disposable"]:
+        raise ValueError("imported profiles cannot be disposable")
+    return r
 
 
 def stop(instance):
     active, _, _ = systemd_status(instance)
     if active != "inactive":
-        run(*sudo_command(), "systemctl", "stop", instance.unit, timeout=40)
+        privileged("stop", instance.name, timeout=40)
 
 
 def delete_disposable_state(instance):
     if not instance.disposable or not DISPOSABLE_INSTANCE.fullmatch(instance.name):
         raise ValueError("only disposable instance data can be deleted")
-    worker = Path(__file__).resolve()
-    run(*sudo_command(), Path(sys.executable).resolve(), worker, instance.name,
-        str(instance.uid), "delete-disposable", timeout=120)
+    privileged("delete-disposable", instance.name, timeout=120)
 
 
 def remove_disposable_state(instance):
@@ -262,8 +404,7 @@ def remove_disposable_state(instance):
 
 
 def install_system_agent_guard():
-    worker = Path(__file__).resolve()
-    run(*sudo_command(), Path(sys.executable).resolve(), worker, "install-system-agent-guard")
+    privileged("install-agent-guard")
 
 
 def copy_system_agent_guard():
@@ -283,9 +424,7 @@ def copy_system_agent_guard():
 
 
 def import_stock(instance, images):
-    worker = Path(__file__).resolve()
-    run(*sudo_command(), Path(sys.executable).resolve(), worker, instance.name, str(instance.uid),
-        "import-stock", images, timeout=600)
+    privileged("import-stock", instance.name, images, timeout=600)
 
 
 def copy_stock(instance, images):
@@ -711,9 +850,65 @@ def check_children(children):
 
 
 def guest(instance, *args, timeout=6):
-    prefix = sudo_command() if os.geteuid() != 0 else ()
-    return output(*prefix, *instance.lxc_command("attach", "--clear-env", "--",
-                                                 "/system/bin/" + args[0], *args[1:]), timeout=timeout)
+    if os.geteuid() != 0:
+        return privileged("exec", instance.name, *args, timeout=timeout, capture_output=True).stdout.strip()
+    return output(*instance.lxc_command("attach", "--clear-env", "--",
+                                        "/system/bin/" + args[0], *args[1:]), timeout=timeout)
+
+
+GUEST_PROGRAM = re.compile(r"[A-Za-z0-9_.+-]+")
+
+
+def caller_uid():
+    # sudo and pkexec set these from the real caller and drop them from user input.
+    for key in ("SUDO_UID", "PKEXEC_UID"):
+        value = os.environ.get(key, "")
+        if value.isdecimal() and int(value) != 0:
+            return int(value)
+    raise ValueError("run wmctl-helper through sudo or pkexec from your desktop account")
+
+
+def helper_main(argv):
+    """Privileged operations, run as root on behalf of the calling desktop user."""
+    if os.geteuid() != 0:
+        raise ValueError("wmctl-helper must run as root through sudo or pkexec")
+    if not argv:
+        raise ValueError("expected a helper operation")
+    uid = caller_uid()
+    pwd.getpwuid(uid)
+    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    operation, *args = argv
+    if operation == "install-agent-guard" and not args:
+        copy_system_agent_guard()
+        return 0
+    if not args or not INSTANCE_NAME.fullmatch(args[0]):
+        raise ValueError("expected a valid instance name")
+    instance = Instance(args[0], uid)
+    if operation == "start" and len(args) == 2:
+        request = json.loads(args[1])
+        if request.get("instance") != instance.name:
+            raise ValueError("start request names a different instance")
+        launch(uid, request)
+    elif operation == "stop" and len(args) == 1:
+        active, _, _ = systemd_status(instance)
+        if active != "inactive":
+            run("systemctl", "stop", instance.unit, timeout=40)
+    elif operation == "logs" and len(args) == 1:
+        os.execvp("journalctl", ["journalctl", "--no-pager", "-n", "200", "-u", instance.unit])
+    elif operation == "exec" and len(args) >= 2 and GUEST_PROGRAM.fullmatch(args[1]):
+        active, _, _ = systemd_status(instance)
+        if active != "active" and active != "activating":
+            raise ValueError(f"{instance.name} is not running")
+        command = instance.lxc_command("attach", "--clear-env", "--", "/system/bin/" + args[1], *args[2:])
+        os.execvp(command[0], command)
+    elif operation == "delete-disposable" and len(args) == 1:
+        remove_disposable_state(Instance(instance.name, uid, disposable=True))
+    elif operation == "import-stock" and len(args) == 2:
+        require_images(Path(args[1]))
+        copy_stock(instance, Path(args[1]))
+    else:
+        raise ValueError(f"unsupported helper operation: {operation}")
+    return 0
 
 
 def wait_for_boot(instance, children, address, width, height):
@@ -824,10 +1019,7 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
 
 
 def main():
-    # Entry points are started as transient system services by wmctl.
-    if os.geteuid() == 0 and sys.argv[1:] == ["install-system-agent-guard"]:
-        copy_system_agent_guard()
-        return
+    # Entry points are started as transient system services by wmctl-helper.
     if os.geteuid() != 0 or len(sys.argv) < 4:
         raise ValueError("expected a privileged Waydroid Manager service")
     name, uid, action, *args = sys.argv[1:]

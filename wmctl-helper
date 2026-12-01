@@ -1,0 +1,20 @@
+#!/usr/bin/python3 -I
+"""Privileged half of Waydroid Manager. wmctl runs it through sudo or pkexec.
+
+It acts only on the calling user's own instances (keyed by SUDO_UID/PKEXEC_UID)
+and validates every request before touching systemd, LXC or the network.
+"""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
+import wmruntime  # noqa: E402
+
+if __name__ == "__main__":
+    try:
+        sys.exit(wmruntime.helper_main(sys.argv[1:]))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f"wmctl-helper: {error}")

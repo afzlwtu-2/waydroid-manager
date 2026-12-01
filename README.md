@@ -8,12 +8,16 @@
 Each one gets its own data, IP address, resolution, ADB endpoint and root. Run them in Wayland windows
 or fully headless, start them at boot with systemd, and let AI agents drive them over MCP.
 
-[![Platform: Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)](#requirements)
-[![Wayland](https://img.shields.io/badge/display-Wayland%20%7C%20headless-1f6feb)](#display-modes-windowed-and-headless)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](#requirements)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)](#-requirements)
+[![Wayland](https://img.shields.io/badge/display-Wayland%20%7C%20headless-1f6feb)](#-display-modes-windowed-and-headless)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](#-requirements)
 [![systemd](https://img.shields.io/badge/init-systemd-30D475)](#start-profiles-at-boot-with-systemd)
 [![Root: Magisk](https://img.shields.io/badge/root-Magisk-00AF9C)](#step-2--root-waydroid-with-magisk)
 [![MCP server](https://img.shields.io/badge/AI%20agents-MCP%20server-8A2BE2)](#mcp-server-for-ai-agents)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/afzlwtu-2/waydroid-manager/main/install.sh | bash
+```
 
 [Features](#-features) •
 [Installation](#-installation) •
@@ -38,13 +42,13 @@ You don't hand-edit LXC configs, bridges, `iptables`/`nftables` rules or DHCP. `
 tears down all of the networking and interfaces itself, supervised by systemd.
 
 ```console
-$ wmctl start agent-1 && wmctl start agent-2
-agent-1 is ready at 192.168.233.11:5555 (480x1048)
-agent-2 is ready at 192.168.233.12:5555 (1920x1080)
+$ wmctl start phone && wmctl start tablet
+phone is ready at 192.168.233.10:5555 (720x1280)
+tablet is ready at 192.168.233.11:5555 (1280x800)
 
 $ wmctl status
-agent-1   active (running)   192.168.233.11:5555   480x1048 portrait     media 40%
-agent-2   active (running)   192.168.233.12:5555   1920x1080 landscape   media 0% (muted)
+phone    active (running)   192.168.233.10:5555   720x1280 portrait    media 40%
+tablet   active (running)   192.168.233.11:5555   1280x800 landscape   media 0% (muted)
 ```
 
 ## ✨ Features
@@ -53,6 +57,8 @@ agent-2   active (running)   192.168.233.12:5555   1920x1080 landscape   media 0
 | --- | --- | --- |
 | 🧩 | **Multiple Waydroid instances** | Run any number of Android profiles at once, each with isolated `/data`, overlays, Binder devices and LXC container. |
 | 🌐 | **Automatic networking** | A managed Linux bridge, nftables firewall, `dnsmasq` DHCP with static leases and `slirp4netns` NAT. Each profile gets a fixed IP and the profiles can reach each other. |
+| 🔑 | **No passwordless sudo needed** | A small root-owned helper is the only privileged entry point. The installer authorizes just that helper through a scoped sudo or polkit rule, so you don't need general passwordless sudo. |
+| 🐧 | **One-line install on any systemd distro** | `curl … \| bash` installs host packages on Arch, Debian/Ubuntu, Fedora and openSUSE, and can set up Magisk for you. |
 | ⚙️ | **systemd native** | Each profile and the shared network run as systemd services with cgroup v2 delegation and clean `ExecStopPost` teardown. `wmctl enable` starts profiles at login or boot. |
 | 🖥️ | **Windowed or headless** | Native Wayland windows, or headless profiles on a private Gamescope compositor you can `attach` to with scrcpy at any time. |
 | 📐 | **Per-profile resolution** | Choose width, height and orientation for each profile or for a single boot. `height = 0` fits the desktop work area. |
@@ -70,11 +76,12 @@ agent-2   active (running)   192.168.233.12:5555   1920x1080 landscape   media 0
 
 - A Linux desktop with **systemd**, **cgroup v2** and kernel **Binder** support (`binder_linux`, or a kernel such as linux-zen or CachyOS that ships it)
 - **Python 3.11+**
-- `sudo`, `lxc`, `iproute2` (`ip`), `nftables` (`nft`), `dnsmasq`, `slirp4netns`
+- `sudo` or polkit (`pkexec`) — any normal desktop install has one
+- `lxc`, `iproute2` (`ip`), `nftables` (`nft`), `dnsmasq`, `slirp4netns` (the installer installs these)
 - Optional: Android Platform Tools (`adb`), `gamescope` for headless profiles, `scrcpy` to view headless profiles, [`uv`](https://docs.astral.sh/uv/) for the MCP server
 
 <details>
-<summary>Install the host packages on common distros</summary>
+<summary>Install the host packages yourself (the installer does this for you)</summary>
 
 ```sh
 # Arch Linux / CachyOS / EndeavourOS
@@ -140,14 +147,33 @@ profile, so your stock Waydroid overlay isn't modified any further. The same scr
 
 ### Step 3 — Install Waydroid Manager
 
+Run the one-line installer as your normal desktop user:
+
 ```sh
-git clone https://github.com/afzlwtu-2/waydroid-manager
-cd waydroid-manager
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/afzlwtu-2/waydroid-manager/main/install.sh | bash
 ```
 
-`install.sh` checks every prerequisite above, links `wmctl` into `~/.local/bin`, and runs
-`wmctl doctor`. Run it as your desktop user, not root. `wmctl` calls `sudo` only for the steps that need it.
+It asks for your password **once**, then:
+
+1. installs the host packages for your distro (`pacman`, `apt`, `dnf` or `zypper`)
+2. checks Waydroid, its images and the Magisk bootstrap, and offers to run Step 2 for you if Magisk is missing
+3. installs Waydroid Manager to `/opt/waydroid-manager` (root-owned) and links `/usr/local/bin/wmctl`
+4. creates the `waydroid-manager` group, adds you to it, and authorizes **only** `wmctl-helper` through a scoped sudo rule and a polkit rule
+5. runs `wmctl doctor`
+
+```sh
+# Options: pass them after "bash -s --"
+curl -fsSL https://raw.githubusercontent.com/afzlwtu-2/waydroid-manager/main/install.sh | bash -s -- --yes --with-magisk
+#   --yes           answer yes to every prompt
+#   --with-magisk   install Magisk with waydroid_script if it's missing
+#   --no-deps       skip installing host packages
+#   --ref v1.0      install a specific branch or tag
+#   --user NAME     authorize another desktop user (when running as root)
+#   --uninstall     remove wmctl, the helper and its rules (keeps your Android data)
+```
+
+Prefer to read it first? `git clone https://github.com/afzlwtu-2/waydroid-manager && cd waydroid-manager && less install.sh && ./install.sh`.
+The installer uses the checkout it runs from.
 
 ```console
 $ wmctl doctor
@@ -155,23 +181,43 @@ $ wmctl doctor
 [ok] cgroup v2
 [ok] dnsmasq
 [ok] slirp4netns
+[ok] privileged helper via sudo rule (no password)
 [ok] Waydroid Magisk bootstrap /var/lib/waydroid/overlay/system/etc/init
 [ok] GPU render node /dev/dri/renderD128 (intel)
-[ok] agent-1 subnet 192.168.233.0/24 is available
+[ok] phone subnet 192.168.233.0/24 is available
 ...
 ```
+
+### How privileges work
+
+`wmctl` runs as you. Creating LXC containers, bridges and firewall rules needs root, so every
+privileged step goes through **`wmctl-helper`**, a small root-owned program in `/opt/waydroid-manager`:
+
+- It acts only on **your own** profiles, identified by the user ID that `sudo` or `pkexec` reports. It can't touch another user's instances or the stock Waydroid session.
+- It validates each request: instance names, private `/24` addresses, root-owned Android images, a Wayland socket you own, and ADB keys you can read.
+- It's the **only** command the installer authorizes. You don't need general passwordless sudo.
+
+`wmctl` picks the first method that works: the installed sudo rule, then the polkit rule, then an
+ordinary `sudo` password prompt in a terminal, then a `pkexec` prompt. Without the installer, `wmctl` still works
+from a Git checkout and asks for your password when it needs root.
+
+> [!NOTE]
+> Membership in the `waydroid-manager` group lets that user start root-run Android containers, much like the
+> `docker` or `libvirt` groups. Add only users you trust.
 
 ## ⚡ Quick start
 
 ```sh
 wmctl status                          # list profiles and whether they're running
-wmctl start agent-1                   # boot a profile (headless by default)
-wmctl attach agent-1                  # open a viewer for it
-wmctl adb agent-1 shell wm size       # run ADB against that profile
-wmctl shell agent-1 su -c id          # root shell
-wmctl stop agent-1                    # stop it and keep its data
+wmctl start phone                     # boot a profile (headless by default)
+wmctl attach phone                    # open a viewer for it
+wmctl adb phone shell wm size         # run ADB against that profile
+wmctl shell phone su -c id            # root shell
+wmctl stop phone                      # stop it and keep its data
 ```
 
+Your profiles live in `~/.config/waydroid-manager/profiles.toml`, which is created from
+[`profiles.example.toml`](profiles.example.toml) on first run. It contains a headless `phone` and a windowed `tablet`.
 Create your own profiles:
 
 ```sh
@@ -226,7 +272,7 @@ flowchart LR
 ```
 
 - **The bridge, DHCP and firewall start with the first profile and are removed after the last one stops.** A transient systemd service owns them, and its `ExecStopPost` cleans up even after a crash.
-- **Static, predictable IPs.** Each profile has a fixed address, so `adb connect 192.168.233.11:5555` always reaches the same profile.
+- **Static, predictable IPs.** Each profile has a fixed address, so `adb connect 192.168.233.10:5555` always reaches the same profile.
 - **Profiles reach each other directly**, and reach the internet through user-mode NAT (`slirp4netns`). Your host's firewall, routes and existing interfaces aren't changed.
 - **No conflicts.** `wmctl add` picks a free address, and `wmctl doctor` blocks a subnet that overlaps an existing host route. The stock Waydroid network (`192.168.240.0/24`) keeps working beside it.
 
@@ -242,7 +288,7 @@ to see what happened during a boot.
 ### Start profiles at boot with systemd
 
 ```sh
-wmctl enable agent-2           # start agent-2 automatically
+wmctl enable phone             # start phone automatically
 wmctl enable work --now        # enable and start it right away
 wmctl disable work --now       # disable and stop it
 ```
@@ -257,30 +303,18 @@ to the right target:
 
 `rename` and `delete` keep the autostart links up to date, and `wmctl status` shows which profiles are enabled.
 
-Unattended starts need two one-time settings:
+These units start without a password because the installer authorized `wmctl-helper`
+([How privileges work](#how-privileges-work)). To start headless profiles at boot, before anyone logs in, enable lingering once:
 
 ```sh
-# 1. Start your user services at boot, before you log in (headless profiles)
 sudo loginctl enable-linger "$USER"
-
-# 2. Allow wmctl's privileged steps without a password prompt
-sudo visudo -f /etc/sudoers.d/waydroid-manager
 ```
-
-```sudoers
-# /etc/sudoers.d/waydroid-manager — replace "alice" with your user name
-alice ALL=(root) NOPASSWD: /usr/bin/systemd-run, /usr/bin/systemctl, /usr/bin/journalctl, /usr/bin/lxc-attach, /usr/bin/python3
-```
-
-> [!WARNING]
-> Passwordless `systemd-run` and `python3` are equivalent to passwordless root for that user. Only add
-> this rule on a single-user machine you control. Interactive `wmctl start` works without it and asks for your password.
 
 > [!TIP]
 > A profile with `height = 0` measures the desktop work area at boot. For a headless profile that starts
 > before login, give it a fixed height, or set `WMCTL_WORKAREA_HEIGHT` in the unit's environment.
 
-## 🖥️ Display modes: windowed and headless
+## 🪟 Display modes: windowed and headless
 
 - **Windowed** profiles open a native Wayland window on your desktop.
 - **Headless** profiles run on a dedicated Gamescope compositor inside the profile's systemd service.
@@ -290,8 +324,8 @@ alice ALL=(root) NOPASSWD: /usr/bin/systemd-run, /usr/bin/systemctl, /usr/bin/jo
 Switch modes for one boot with `--headless` or `--window`, or permanently with `headless = true/false` in the config:
 
 ```sh
-wmctl restart agent-1 --window
-wmctl start agent-2 --width 1080 --height 1920 --orientation portrait --mute
+wmctl restart phone --window
+wmctl start tablet --width 1080 --height 1920 --orientation portrait --mute
 ```
 
 ## 🔐 Root, ADB and input
@@ -310,7 +344,8 @@ in your Waydroid image.
 
 ## 🛠️ Configuration
 
-Profiles live in [`profiles.toml`](profiles.toml) (or pass `--config /path/to/profiles.toml`):
+Profiles live in `~/.config/waydroid-manager/profiles.toml`. Set `WMCTL_CONFIG` or pass `--config PATH` to use
+another file. A Git checkout that has its own `profiles.toml` uses that file instead.
 
 ```toml
 [images]
@@ -319,11 +354,12 @@ directory = "/var/lib/waydroid/images"
 [network]
 subnet = "192.168.233.0/24"
 
-[profiles.agent-1]
-instance = "wma"                 # unique ID: names the unit, bridge membership and data directory
-address = "192.168.233.11/24"    # fixed guest IP on the shared subnet
-width = 480
-height = 0                       # 0 = desktop work-area height
+[profiles.phone]
+instance = "wmph"                # unique ID (1-6 chars): names the unit and data directory
+address = "192.168.233.10/24"    # fixed guest IP on the shared subnet (.4 to .254)
+width = 720
+height = 1280                    # 0 = desktop work-area height
+headless = true
 testing = true                   # let MCP agents claim this profile
 
 [profiles.work]
@@ -368,7 +404,7 @@ can manage Android test devices on their own:
 
 - `--testing AGENT` exposes the shared testing pool. Disposable profiles must be named `<agent>-*`, and the ones an agent creates are stopped and deleted on `waydroid_release` or when the server exits.
 - `--profile PROFILE` pins a client to a single profile.
-- Start the client with your desktop's Wayland environment and `PATH`. Lifecycle tools use non-interactive `sudo` (see [systemd](#start-profiles-at-boot-with-systemd)). Set the client's tool timeout to at least 305 seconds for cold boots.
+- Start the client with your desktop's Wayland environment and `PATH`. Lifecycle tools need the installer's helper authorization because MCP can't answer a password prompt. Set the client's tool timeout to at least 305 seconds for cold boots.
 
 `wmctl install-agent-guard` adds a `waydroid` shim to `~/.local/bin` that points agents to `wmctl`
 instead of the stock CLI. Add `--system` to cover `sudo`'s PATH too.
@@ -423,6 +459,21 @@ Yes. Profiles boot with Magisk. Install the bootstrap once with `waydroid_script
 </details>
 
 <details>
+<summary><b>Do I need passwordless sudo?</b></summary>
+
+No. The installer asks for your password once and authorizes only the root-owned `wmctl-helper`, through a
+scoped sudo rule or a polkit rule. Without the installer, `wmctl` asks for your password when it needs root.
+</details>
+
+<details>
+<summary><b>Which Linux distributions are supported?</b></summary>
+
+Any systemd distribution that runs Waydroid. The installer installs packages automatically on Arch Linux,
+CachyOS, Manjaro, EndeavourOS, Debian, Ubuntu, Linux Mint, Pop!_OS, Fedora and openSUSE. On other distributions,
+install the packages listed in [Requirements](#-requirements) and run it with `--no-deps`.
+</details>
+
+<details>
 <summary><b>Does it work on X11?</b></summary>
 
 Windowed profiles need a Wayland session, as Waydroid itself does. Headless profiles bring their own
@@ -436,6 +487,7 @@ uv run --with "mcp>=2.3,<3" python3 -m unittest discover -s tests -v
 ```
 
 The tests mock `sudo`, `systemctl` and the network tools, so they run without starting Android.
+From a checkout, `./wmctl` works directly and asks for your password when it needs root.
 
 ---
 
