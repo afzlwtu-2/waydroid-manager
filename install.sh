@@ -28,7 +28,10 @@ SUDOERS_FILE="/etc/sudoers.d/waydroid-manager"
 IMAGES="/var/lib/waydroid/images"
 MAGISK="/var/lib/waydroid/overlay/system/etc/init"
 FILES_EXEC=(wmctl wmctl-helper waydroid-agent)
-FILES_DATA=(wmruntime.py wmandroid.py wmlease.py wmworkarea.py wm-mcp.py profiles.example.toml README.md)
+FILES_DATA=(wmruntime.py wmandroid.py wmlease.py wmworkarea.py wm-mcp.py wmui.py wmui.html wmui.svg
+            profiles.example.toml README.md)
+DESKTOP_FILE="/usr/share/applications/io.github.afzlwtu2.WaydroidManager.desktop"
+ICON_FILE="/usr/share/icons/hicolor/scalable/apps/io.github.afzlwtu2.WaydroidManager.svg"
 
 ASSUME_YES=0 DEPS=1 WITH_MAGISK=0 UNINSTALL=0 TARGET_USER=""
 
@@ -226,6 +229,28 @@ install_files() {
     as_root ln -sfn "$PREFIX/wmctl" /usr/local/bin/wmctl
     ok "$PREFIX (root-owned, read-only for users)"
     ok "/usr/local/bin/wmctl"
+
+    local tmp
+    tmp=$(mktemp)
+    cat > "$tmp" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Waydroid Manager
+GenericName=Android Instance Manager
+Comment=Run, monitor and control multiple Waydroid Android instances
+Exec=/usr/local/bin/wmctl ui
+Icon=io.github.afzlwtu2.WaydroidManager
+Terminal=false
+Categories=System;Emulator;Monitor;
+Keywords=waydroid;android;emulator;container;adb;
+StartupWMClass=waydroid-manager
+EOF
+    as_root install -D -m 0644 -o root -g root "$tmp" "$DESKTOP_FILE"
+    as_root install -D -m 0644 -o root -g root "$SOURCE/wmui.svg" "$ICON_FILE"
+    rm -f "$tmp"
+    have update-desktop-database && as_root update-desktop-database -q /usr/share/applications 2>/dev/null || true
+    have gtk-update-icon-cache && as_root gtk-update-icon-cache -q /usr/share/icons/hicolor 2>/dev/null || true
+    ok "app launcher \"Waydroid Manager\" (runs wmctl ui)"
 }
 
 authorize() {
@@ -293,7 +318,7 @@ EOF
 uninstall() {
     step "Removing Waydroid Manager"
     if [ "$(readlink /usr/local/bin/wmctl 2>/dev/null)" = "$PREFIX/wmctl" ]; then as_root rm -f /usr/local/bin/wmctl; fi
-    as_root rm -rf "$PREFIX" "$SUDOERS_FILE" "$POLICY_FILE" "$RULES_FILE"
+    as_root rm -rf "$PREFIX" "$SUDOERS_FILE" "$POLICY_FILE" "$RULES_FILE" "$DESKTOP_FILE" "$ICON_FILE"
     ok "removed $PREFIX, /usr/local/bin/wmctl and the helper rules"
     printf '  Android data is kept in /var/lib/waydroid-manager and profiles in ~/.config/waydroid-manager.\n'
     printf '  Remove the %s group with: sudo groupdel %s\n' "$GROUP" "$GROUP"
@@ -327,7 +352,8 @@ main() {
     ${run_as[@]+"${run_as[@]}"} /usr/local/bin/wmctl doctor || warn "fix the blocked checks above, then run: wmctl doctor"
 
     printf '\n%s✓ Installed.%s Try:\n' "$GREEN$BOLD" "$RESET"
-    printf '    wmctl status\n    wmctl start phone\n    wmctl attach phone\n'
+    printf '    wmctl ui          # dashboard (also in your app menu as "Waydroid Manager")\n'
+    printf '    wmctl start phone\n    wmctl attach phone\n'
     printf '  Profiles: ~/.config/waydroid-manager/profiles.toml   Docs: https://github.com/%s\n' "$REPO"
     printf '  %sLog out and back in once so the %s group membership applies everywhere.%s\n' "$DIM" "$GROUP" "$RESET"
 }

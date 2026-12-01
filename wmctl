@@ -663,6 +663,16 @@ def main():
     adb = commands.add_parser("adb", help="connect or run an ADB command against a profile")
     adb.add_argument("profile")
     adb.add_argument("arguments", nargs=argparse.REMAINDER)
+    ui = commands.add_parser("ui", help="open the Waydroid Manager dashboard")
+    ui.add_argument("--port", type=int, default=0, help="listen on this 127.0.0.1 port (default: random)")
+    window = ui.add_mutually_exclusive_group()
+    window.add_argument("--browser", dest="window", action="store_const", const="browser",
+                        help="open in the default browser instead of an app window")
+    window.add_argument("--no-open", dest="window", action="store_const", const="none",
+                        help="only print the dashboard URL")
+    ui.set_defaults(window="app")
+    ui.add_argument("--idle-exit", type=int, default=900, metavar="SECONDS",
+                    help="stop the server after this long without an open dashboard (0 keeps it running)")
     mcp = commands.add_parser("mcp", help="serve local MCP tools over stdio")
     mcp_scope = mcp.add_mutually_exclusive_group(required=True)
     mcp_scope.add_argument("--profile", help="expose a single named profile to this client")
@@ -671,6 +681,11 @@ def main():
     try:
         if os.getuid() != 0:
             seed_config(args.config)
+        if args.command == "ui":
+            if os.getuid() == 0:
+                raise ValueError("run wmctl as your desktop user")
+            import wmui
+            return wmui.serve(args.config, args.port, args.window, args.idle_exit)
         if args.command == "install-agent-guard":
             if os.getuid() == 0:
                 raise ValueError("run wmctl as your desktop user")
@@ -839,7 +854,7 @@ def main():
                     print(f"{profile.name} uses its native Wayland window.")
                     return 0
             env = adb_environment(backend)
-            if args.command in ("attach", "shell"):
+            if args.command in ("attach", "shell") or args.arguments:
                 runtime.run("adb", "connect", target, capture_output=True, env=env)
                 runtime.run("adb", "-s", target, "get-state", capture_output=True, env=env)
             if args.command == "attach":

@@ -1,0 +1,938 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waydroid Manager</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<style>
+:root {
+  --bg: #090d12; --bg-2: #0e141b; --surface: rgba(255,255,255,.035); --surface-2: rgba(255,255,255,.06);
+  --surface-solid: #111821; --border: rgba(255,255,255,.08); --border-strong: rgba(255,255,255,.14);
+  --text: #e8eef4; --muted: #8a97a6; --faint: #5b6775;
+  --accent: #3ddc84; --accent-ink: #062b16; --accent-soft: rgba(61,220,132,.14);
+  --cyan: #22d3ee; --violet: #a78bfa; --amber: #fbbf24; --red: #f87171; --blue: #60a5fa;
+  --shadow: 0 1px 0 rgba(255,255,255,.04) inset, 0 20px 40px -24px rgba(0,0,0,.7);
+  --radius: 18px; --radius-sm: 11px;
+  --font: "Inter", "SF Pro Text", system-ui, -apple-system, "Segoe UI", Roboto, Cantarell, "Noto Sans", sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, "DejaVu Sans Mono", monospace;
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  --bg: #f4f6f9; --bg-2: #eef1f5; --surface: #ffffff; --surface-2: #f3f5f8; --surface-solid: #ffffff;
+  --border: #e2e7ee; --border-strong: #cfd6df; --text: #0f1720; --muted: #5d6b7b; --faint: #94a0ad;
+  --accent: #16a34a; --accent-ink: #ffffff; --accent-soft: rgba(22,163,74,.1);
+  --cyan: #0891b2; --violet: #7c3aed; --amber: #d97706; --red: #dc2626; --blue: #2563eb;
+  --shadow: 0 1px 2px rgba(15,23,32,.04), 0 12px 32px -20px rgba(15,23,32,.25);
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body {
+  background: var(--bg); color: var(--text); font: 14px/1.45 var(--font); -webkit-font-smoothing: antialiased;
+  background-image: radial-gradient(1200px 600px at 8% -10%, rgba(61,220,132,.09), transparent 60%),
+                    radial-gradient(900px 500px at 100% 0%, rgba(34,211,238,.07), transparent 60%);
+  background-attachment: fixed;
+}
+:root[data-theme="light"] body { background-image: radial-gradient(1200px 600px at 8% -10%, rgba(22,163,74,.07), transparent 60%); }
+button, input, select { font: inherit; color: inherit; }
+svg { display: block; }
+.hidden { display: none !important; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.muted { color: var(--muted); }
+
+/* Top bar */
+.topbar {
+  position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 20px; padding: 14px 28px;
+  backdrop-filter: saturate(160%) blur(18px); background: color-mix(in srgb, var(--bg) 78%, transparent);
+  border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.brand img { width: 38px; height: 38px; border-radius: 11px; box-shadow: 0 6px 18px -6px rgba(61,220,132,.55); }
+.brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
+.brand small { display: block; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; }
+.summary { display: flex; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+.chip-stat { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); font-size: 12.5px; white-space: nowrap; }
+.chip-stat b { font-weight: 650; font-variant-numeric: tabular-nums; }
+.chip-stat i { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.top-actions { display: flex; gap: 8px; }
+
+/* Buttons */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 34px; padding: 0 14px;
+  border-radius: 10px; border: 1px solid var(--border-strong); background: var(--surface-2); cursor: pointer;
+  font-weight: 560; font-size: 13px; transition: background .15s, border-color .15s, transform .08s, opacity .15s; white-space: nowrap;
+}
+.btn:hover { background: color-mix(in srgb, var(--surface-2) 70%, var(--text) 8%); }
+.btn:active { transform: translateY(1px); }
+.btn:disabled { opacity: .45; cursor: default; transform: none; }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; box-shadow: 0 8px 20px -10px var(--accent); }
+.btn.primary:hover { background: color-mix(in srgb, var(--accent) 88%, white); }
+.btn.danger { color: var(--red); border-color: color-mix(in srgb, var(--red) 35%, transparent); background: color-mix(in srgb, var(--red) 8%, transparent); }
+.btn.ghost { background: transparent; border-color: transparent; }
+.btn.ghost:hover { background: var(--surface-2); }
+.btn.icon { width: 34px; padding: 0; }
+.btn svg { width: 16px; height: 16px; }
+.btn .badge { min-width: 18px; height: 18px; border-radius: 9px; background: var(--accent); color: var(--accent-ink); font-size: 11px; display: grid; place-items: center; padding: 0 5px; }
+
+/* Layout */
+main { padding: 22px 28px 60px; max-width: 1680px; margin: 0 auto; }
+.banner { display: flex; gap: 12px; align-items: flex-start; margin: 0 0 18px; padding: 12px 16px; border-radius: 14px; border: 1px solid; font-size: 13px; }
+.banner.warn { background: color-mix(in srgb, var(--amber) 9%, transparent); border-color: color-mix(in srgb, var(--amber) 30%, transparent); }
+.banner.error { background: color-mix(in srgb, var(--red) 9%, transparent); border-color: color-mix(in srgb, var(--red) 30%, transparent); }
+.banner svg { width: 18px; height: 18px; flex: none; margin-top: 1px; }
+.banner code { font-family: var(--mono); font-size: 12px; background: var(--surface-2); padding: 1px 6px; border-radius: 6px; }
+.toolbar { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+.toolbar h2 { margin: 0 8px 0 0; font-size: 20px; letter-spacing: -.02em; }
+.segmented { display: inline-flex; padding: 3px; border-radius: 11px; background: var(--surface); border: 1px solid var(--border); }
+.segmented button { border: 0; background: transparent; padding: 5px 12px; border-radius: 8px; cursor: pointer; color: var(--muted); font-weight: 560; font-size: 12.5px; }
+.segmented button.on { background: var(--surface-2); color: var(--text); box-shadow: 0 1px 0 var(--border-strong) inset; }
+.search { margin-left: auto; position: relative; }
+.search input { height: 34px; width: 240px; padding: 0 12px 0 34px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); outline: none; }
+.search input:focus { border-color: var(--accent); }
+.search svg { position: absolute; left: 11px; top: 9px; width: 16px; height: 16px; color: var(--faint); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 18px; align-items: start; }
+
+/* Card */
+.card {
+  position: relative; display: flex; gap: 18px; padding: 18px; border-radius: var(--radius); cursor: pointer;
+  background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow);
+  transition: border-color .2s, transform .2s, box-shadow .2s; animation: rise .35s ease both;
+}
+.card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+.card.running { border-color: color-mix(in srgb, var(--accent) 26%, var(--border)); }
+.card.running::before { content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none;
+  background: linear-gradient(140deg, color-mix(in srgb, var(--accent) 16%, transparent), transparent 40%); opacity: .55; }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+.card-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; position: relative; }
+.card-head { display: flex; align-items: flex-start; gap: 10px; }
+.card-title { min-width: 0; flex: 1; }
+.card-title h3 { margin: 0; font-size: 17px; font-weight: 680; letter-spacing: -.015em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-sub { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; margin-top: 2px; flex-wrap: wrap; }
+.card-sub .res { width: 100%; padding-left: 4px; }
+.copy { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 2px 4px; border-radius: 6px; display: inline-flex; align-items: center; gap: 4px; font-family: var(--mono); font-size: 12px; }
+.copy:hover { color: var(--text); background: var(--surface-2); }
+.copy svg { width: 12px; height: 12px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px 4px 9px; border-radius: 999px; font-size: 12px; font-weight: 620; white-space: nowrap; border: 1px solid transparent; }
+.pill .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.pill.running { color: var(--accent); background: var(--accent-soft); }
+.pill.running .dot { box-shadow: 0 0 0 0 currentColor; animation: pulse 2s infinite; }
+.pill.busy { color: var(--amber); background: color-mix(in srgb, var(--amber) 12%, transparent); }
+.pill.failed { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+.pill.stopped { color: var(--muted); background: var(--surface-2); }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent); } 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+.spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .7s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.tags { display: flex; gap: 6px; flex-wrap: wrap; }
+.tag { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; padding: 2px 8px; border-radius: 7px; background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); white-space: nowrap; }
+.tag svg { width: 12px; height: 12px; }
+.tag.green { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 25%, transparent); background: var(--accent-soft); }
+.tag.violet { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 25%, transparent); background: color-mix(in srgb, var(--violet) 10%, transparent); }
+.tag.cyan { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 25%, transparent); background: color-mix(in srgb, var(--cyan) 10%, transparent); }
+.tag.amber { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 25%, transparent); background: color-mix(in srgb, var(--amber) 10%, transparent); }
+
+/* Device preview */
+.device { flex: none; width: 128px; display: flex; align-items: center; justify-content: center; }
+.screen {
+  position: relative; width: 100%; max-height: 228px; border-radius: 16px; overflow: hidden; background: #05080b;
+  border: 5px solid #1a222c; box-shadow: 0 0 0 1px rgba(255,255,255,.06), 0 18px 34px -18px rgba(0,0,0,.85);
+}
+:root[data-theme="light"] .screen { border-color: #1f2933; }
+.screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .35s; }
+.screen img.ready { opacity: 1; }
+.screen .placeholder { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: #5b6775; font-size: 11px; gap: 6px;
+  background: radial-gradient(120% 80% at 50% 0%, #142030, #070a0e); }
+.screen .placeholder svg { width: 28px; height: 28px; margin: 0 auto 4px; opacity: .8; }
+.screen.booting .placeholder { background: linear-gradient(110deg, #0b1118 30%, #15212d 50%, #0b1118 70%); background-size: 300% 100%; animation: shimmer 1.6s linear infinite; color: var(--amber); }
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -200% 0; } }
+
+/* Metrics */
+.metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.metric .head { display: flex; flex-direction: column; }
+.metric { padding: 9px 10px 6px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); min-width: 0; }
+.metric .label { font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); font-weight: 650; display: flex; align-items: center; gap: 5px; }
+.metric .label i { width: 6px; height: 6px; border-radius: 2px; }
+.metric .value { font-size: 15px; font-weight: 680; font-variant-numeric: tabular-nums; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+.metric .value small { font-size: 11px; color: var(--muted); font-weight: 500; }
+.metric svg.spark { width: 100%; height: 26px; margin-top: 3px; }
+.idle { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.idle div { padding: 9px 10px; border-radius: 12px; border: 1px dashed var(--border-strong); min-width: 0; }
+.idle b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.idle b.mono { font-size: 12px; }
+.idle span { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); font-weight: 650; }
+.idle b { font-weight: 620; font-size: 13px; }
+.card-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.card-foot .meta { margin-left: auto; color: var(--muted); font-size: 12px; display: flex; gap: 12px; }
+
+/* Drawer */
+.scrim { position: fixed; inset: 0; background: rgba(3,6,10,.55); backdrop-filter: blur(3px); z-index: 40; opacity: 0; pointer-events: none; transition: opacity .2s; }
+.scrim.open { opacity: 1; pointer-events: auto; }
+.drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(720px, 100vw); z-index: 50; background: var(--surface-solid);
+  border-left: 1px solid var(--border); box-shadow: -30px 0 60px -30px rgba(0,0,0,.6); transform: translateX(102%);
+  transition: transform .28s cubic-bezier(.2,.8,.2,1); display: flex; flex-direction: column;
+}
+.drawer.open { transform: none; }
+.drawer-head { padding: 20px 24px 0; display: flex; gap: 14px; align-items: flex-start; }
+.drawer-head h2 { margin: 0; font-size: 22px; letter-spacing: -.02em; }
+.tabs { display: flex; gap: 4px; padding: 14px 24px 0; border-bottom: 1px solid var(--border); overflow-x: auto; }
+.tabs button { border: 0; background: transparent; padding: 10px 12px; cursor: pointer; color: var(--muted); font-weight: 600; border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
+.tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
+.drawer-body { flex: 1; overflow-y: auto; padding: 22px 24px 40px; }
+.hero { display: flex; gap: 20px; margin-bottom: 20px; }
+.hero .device { width: 176px; }
+.hero .screen { max-height: 320px; }
+.hero-side { flex: 1; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.quick { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.info { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 1px; border-radius: 14px; overflow: hidden; border: 1px solid var(--border); background: var(--border); }
+.info div { background: var(--surface-solid); padding: 10px 12px; min-width: 0; }
+.info span { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; font-weight: 640; }
+.info b { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
+.charts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 18px 0; }
+.chart { padding: 14px 14px 10px; border-radius: 14px; border: 1px solid var(--border); background: var(--surface); }
+.chart header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.chart header span { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .07em; font-weight: 650; }
+.chart header b { font-size: 18px; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.chart svg { width: 100%; height: 86px; margin-top: 8px; }
+.chart .legend { display: flex; gap: 4px 12px; font-size: 11.5px; color: var(--muted); margin-top: 4px; flex-wrap: wrap; }
+.chart .legend span { white-space: nowrap; }
+.chart .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
+section.block { margin-bottom: 22px; }
+section.block h4 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.field { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 120px; }
+.field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+.field input[type=text], .field input[type=number], .field select {
+  height: 36px; padding: 0 11px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--surface); outline: none; }
+.field input:focus, .field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; }
+.preset { text-align: left; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); cursor: pointer; }
+.preset b { display: block; font-size: 13px; }
+.preset span { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+.preset.on { border-color: var(--accent); background: var(--accent-soft); }
+.switch { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); }
+.switch p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+.toggle { position: relative; width: 40px; height: 23px; flex: none; }
+.toggle input { opacity: 0; width: 0; height: 0; position: absolute; }
+.toggle span { position: absolute; inset: 0; border-radius: 999px; background: var(--border-strong); transition: background .2s; cursor: pointer; }
+.toggle span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 17px; height: 17px; border-radius: 50%; background: #fff; transition: transform .2s; box-shadow: 0 1px 3px rgba(0,0,0,.3); }
+.toggle input:checked + span { background: var(--accent); }
+.toggle input:checked + span::after { transform: translateX(17px); }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+.volume { display: flex; align-items: center; gap: 12px; }
+.volume output { font-variant-numeric: tabular-nums; font-weight: 650; width: 44px; text-align: right; }
+.console { height: 340px; overflow: auto; padding: 14px; border-radius: 14px; background: #05080b; color: #cfe8d7; border: 1px solid var(--border); font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
+:root[data-theme="light"] .console { background: #0e151c; }
+.console .cmd { color: var(--accent); }
+.console .err { color: #fca5a5; }
+.console-input { display: flex; gap: 8px; margin-top: 10px; }
+.console-input input { flex: 1; height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--surface); font-family: var(--mono); font-size: 13px; outline: none; }
+.console-input input:focus { border-color: var(--accent); }
+.snippets { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.snippets button { border: 1px solid var(--border); background: var(--surface); border-radius: 8px; padding: 4px 9px; font-family: var(--mono); font-size: 11.5px; cursor: pointer; color: var(--muted); }
+.snippets button:hover { color: var(--text); border-color: var(--border-strong); }
+
+/* Modal */
+dialog { border: 1px solid var(--border-strong); border-radius: 20px; padding: 0; background: var(--surface-solid); color: var(--text); width: min(640px, calc(100vw - 32px)); box-shadow: 0 40px 80px -30px rgba(0,0,0,.7); }
+dialog::backdrop { background: rgba(3,6,10,.6); backdrop-filter: blur(4px); }
+dialog header { padding: 22px 24px 4px; }
+dialog header h3 { margin: 0; font-size: 19px; letter-spacing: -.02em; }
+dialog header p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+dialog .content { padding: 16px 24px; display: flex; flex-direction: column; gap: 16px; max-height: 64vh; overflow-y: auto; }
+dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 24px 20px; border-top: 1px solid var(--border); }
+.checks { display: flex; flex-direction: column; gap: 6px; }
+.check { display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); font-size: 13px; }
+.check svg { width: 16px; height: 16px; flex: none; }
+.check.ok svg { color: var(--accent); }
+.check.bad { border-color: color-mix(in srgb, var(--red) 35%, transparent); }
+.check.bad svg { color: var(--red); }
+details.adv summary { cursor: pointer; color: var(--muted); font-weight: 600; font-size: 13px; }
+details.adv[open] summary { margin-bottom: 12px; }
+
+/* Activity + toasts */
+.popover { position: fixed; top: 64px; right: 28px; width: 380px; max-height: 70vh; overflow-y: auto; z-index: 30; padding: 8px; border-radius: 16px; background: var(--surface-solid); border: 1px solid var(--border-strong); box-shadow: 0 30px 60px -30px rgba(0,0,0,.7); }
+.job { padding: 10px 12px; border-radius: 10px; display: flex; flex-direction: column; gap: 4px; }
+.job + .job { border-top: 1px solid var(--border); }
+.job header { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; }
+.job header time { margin-left: auto; color: var(--faint); font-size: 11.5px; font-weight: 500; }
+.job pre { margin: 0; font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: pre-wrap; max-height: 120px; overflow: auto; }
+.state-icon { width: 16px; height: 16px; flex: none; }
+.toasts { position: fixed; bottom: 22px; right: 22px; display: flex; flex-direction: column; gap: 10px; z-index: 70; width: min(380px, calc(100vw - 44px)); }
+.toast { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 14px; background: var(--surface-solid); border: 1px solid var(--border-strong); box-shadow: 0 20px 40px -20px rgba(0,0,0,.6); animation: rise .25s ease both; font-size: 13px; }
+.toast b { display: block; }
+.toast p { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; white-space: pre-wrap; max-height: 90px; overflow: hidden; }
+.toast.ok { border-left: 3px solid var(--accent); }
+.toast.bad { border-left: 3px solid var(--red); }
+.toast.info { border-left: 3px solid var(--amber); }
+.empty { text-align: center; padding: 70px 20px; border: 1px dashed var(--border-strong); border-radius: var(--radius); }
+.empty img { width: 64px; height: 64px; margin: 0 auto 14px; border-radius: 18px; }
+.empty h3 { margin: 0 0 6px; font-size: 20px; }
+.empty p { margin: 0 0 18px; color: var(--muted); }
+.skeleton { height: 250px; border-radius: var(--radius); background: linear-gradient(110deg, var(--surface) 30%, var(--surface-2) 50%, var(--surface) 70%); background-size: 300% 100%; animation: shimmer 1.6s linear infinite; border: 1px solid var(--border); }
+
+@media (max-width: 1100px) { .summary { display: none; } }
+@media (max-width: 720px) {
+  .topbar { padding: 12px 16px; } main { padding: 16px; } .grid { grid-template-columns: 1fr; }
+  .card { flex-direction: column; } .device { width: 100%; max-width: 180px; margin: 0 auto; }
+  .metrics { grid-template-columns: 1fr 1fr; } .search { margin-left: 0; width: 100%; } .search input { width: 100%; }
+  .hero { flex-direction: column; } .hero .device { margin: 0 auto; } .charts { grid-template-columns: 1fr; }
+  .brand small { display: none; } .top-actions .label { display: none; } .popover { right: 16px; left: 16px; width: auto; }
+}
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M8 5.5v13a1 1 0 0 0 1.53.85l10.4-6.5a1 1 0 0 0 0-1.7L9.53 4.65A1 1 0 0 0 8 5.5z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/></symbol>
+  <symbol id="i-restart" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7"/></symbol>
+  <symbol id="i-front" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="7" width="13" height="13" rx="2.5"/><path d="M8 4h10a3 3 0 0 1 3 3v10" stroke-linecap="round"/></g></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></g></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></g></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></g></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="m8 12.5 2.7 2.7L16.5 9.5"/></g></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><path d="m9 9 6 6M15 9l-6 6"/></g></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></g></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 7.3a8 8 0 1 0 11.4 0"/></g></symbol>
+  <symbol id="i-ghost" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5" stroke-dasharray="3 2.4"/></g></symbol>
+  <symbol id="i-window" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18"/></g></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path fill="currentColor" d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+  <symbol id="i-flask" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M9 3h6M10 3v6L4.5 18.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></g></symbol>
+</svg>
+
+<header class="topbar">
+  <div class="brand">
+    <img src="/icon.svg" alt="">
+    <div><h1>Waydroid Manager</h1><small id="config-path">Loading profiles…</small></div>
+  </div>
+  <div class="summary" id="summary"></div>
+  <div class="top-actions">
+    <button class="btn primary" id="new-profile"><svg><use href="#i-plus"/></svg><span class="label">New profile</span></button>
+    <button class="btn" id="doctor"><svg><use href="#i-pulse"/></svg><span class="label">Health check</span></button>
+    <button class="btn" id="activity"><svg><use href="#i-list"/></svg><span class="label">Activity</span><span class="badge hidden" id="activity-count">0</span></button>
+    <button class="btn icon ghost" id="theme" title="Toggle theme"><svg><use href="#i-moon"/></svg></button>
+  </div>
+</header>
+
+<main>
+  <div id="banners"></div>
+  <div class="toolbar">
+    <h2>Instances</h2>
+    <div class="segmented" id="filter">
+      <button data-filter="all" class="on">All</button><button data-filter="running">Running</button><button data-filter="stopped">Stopped</button>
+    </div>
+    <label class="search"><svg><use href="#i-search"/></svg><input id="search" type="text" placeholder="Search profiles" autocomplete="off"></label>
+  </div>
+  <section class="grid" id="grid"><div class="skeleton"></div><div class="skeleton"></div></section>
+</main>
+
+<div class="scrim" id="scrim"></div>
+<aside class="drawer" id="drawer" aria-hidden="true"></aside>
+<div class="popover hidden" id="activity-panel"></div>
+<div class="toasts" id="toasts"></div>
+
+<dialog id="add-dialog">
+  <form method="dialog" id="add-form">
+    <header><h3>New profile</h3><p>An isolated Android instance with its own data, IP address and ADB endpoint.</p></header>
+    <div class="content">
+      <div class="field"><label for="add-name">Name</label><input type="text" id="add-name" required pattern="[a-z][a-z0-9-]{0,31}" placeholder="e.g. work-phone" autocomplete="off"></div>
+      <div class="field"><label>Device size</label><div class="presets" id="add-presets"></div></div>
+      <div class="row">
+        <div class="field"><label for="add-width">Width</label><input type="number" id="add-width" min="1" max="9999" value="720"></div>
+        <div class="field"><label for="add-height">Height</label><input type="number" id="add-height" min="0" max="9999" value="1280"></div>
+      </div>
+      <div class="field"><label>Display mode</label>
+        <div class="segmented" id="add-mode"><button type="button" data-v="headless" class="on">Headless</button><button type="button" data-v="window">Window</button></div>
+      </div>
+      <div class="switch"><div><b>Testing pool</b><p>Let AI agents using <span class="mono">wmctl mcp --testing</span> claim this profile.</p></div><label class="toggle"><input type="checkbox" id="add-testing"><span></span></label></div>
+      <div class="switch"><div><b>Disposable</b><p>Allow deleting the profile and all of its Android data later.</p></div><label class="toggle"><input type="checkbox" id="add-disposable"><span></span></label></div>
+      <details class="adv"><summary>Advanced</summary>
+        <div class="row">
+          <div class="field"><label for="add-address">Guest address</label><input type="text" id="add-address" placeholder="automatic, e.g. 192.168.233.20/24"></div>
+          <div class="field"><label for="add-key">ADB public key</label><input type="text" id="add-key" placeholder="~/.android/adbkey.pub"></div>
+        </div>
+        <div class="switch" style="margin-top:12px"><div><b>Import my existing Waydroid</b><p>Clone the stopped stock Waydroid data into this profile with reflinks.</p></div><label class="toggle"><input type="checkbox" id="add-import"><span></span></label></div>
+      </details>
+    </div>
+    <footer><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="ok" id="add-submit">Create profile</button></footer>
+  </form>
+</dialog>
+
+<dialog id="doctor-dialog">
+  <header><h3>Health check</h3><p id="doctor-summary">Checking host prerequisites…</p></header>
+  <div class="content"><div class="checks" id="doctor-checks"></div></div>
+  <footer><button class="btn" id="doctor-rerun">Run again</button><button class="btn primary" id="doctor-close">Done</button></footer>
+</dialog>
+
+<dialog id="confirm-dialog">
+  <header><h3 id="confirm-title"></h3><p id="confirm-text"></p></header>
+  <footer><button class="btn" id="confirm-cancel">Cancel</button><button class="btn danger" id="confirm-ok">Confirm</button></footer>
+</dialog>
+
+<script>
+"use strict";
+const params = new URLSearchParams(location.search);
+const TOKEN = params.get("token") || sessionStorage.getItem("wm-token") || "";
+if (params.get("token")) { sessionStorage.setItem("wm-token", TOKEN); history.replaceState(null, "", "/" + location.hash); }
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const icon = (name, cls = "") => `<svg class="${cls}"><use href="#i-${name}"/></svg>`;
+const PRESETS = [
+  {name: "Phone", w: 720, h: 1280}, {name: "Phone FHD", w: 1080, h: 1920}, {name: "Tablet", w: 1280, h: 800},
+  {name: "Tablet HD", w: 1920, h: 1200}, {name: "Desktop", w: 1920, h: 1080}, {name: "Work area", w: 480, h: 0},
+];
+const BUSY = {start: "Starting", restart: "Restarting", stop: "Stopping", attach: "Opening", delete: "Deleting",
+              rename: "Renaming", enable: "Enabling", disable: "Disabling", volume: "Adjusting", add: "Creating", "import-stock": "Importing"};
+const COLORS = {cpu: "var(--accent)", mem: "var(--violet)", net: "var(--cyan)", disk: "var(--amber)"};
+
+let state = {profiles: [], jobs: [], host: {}};
+let filter = "all", query = "", selected = null, tab = "overview";
+const seenJobs = new Map();
+const shellHistory = {};
+const shellLog = {};
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {...options, headers: {"X-Token": TOKEN, "Content-Type": "application/json", ...(options.headers || {})}});
+  if (response.status === 403) throw new Error("This dashboard session expired. Run wmctl ui again.");
+  const type = response.headers.get("Content-Type") || "";
+  const data = type.includes("json") ? await response.json() : response;
+  if (!response.ok) throw new Error(data.error || response.statusText);
+  return data;
+}
+const post = (path, body = {}) => api(path, {method: "POST", body: JSON.stringify(body)});
+
+/* Formatting */
+function bytes(value, digits = 1) {
+  if (value == null) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"]; let i = 0; let n = value;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n >= 100 || i === 0 ? Math.round(n) : n.toFixed(digits)} ${units[i]}`;
+}
+const rate = value => value == null ? "—" : `${bytes(value)}/s`;
+function duration(seconds) {
+  if (seconds == null) return "—";
+  const d = Math.floor(seconds / 86400), h = Math.floor(seconds % 86400 / 3600), m = Math.floor(seconds % 3600 / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${seconds % 60}s` : `${seconds}s`;
+}
+const ago = t => { const s = Math.max(0, Math.round(Date.now() / 1000 - t)); return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.floor(s / 60)}m ago` : `${Math.floor(s / 3600)}h ago`; };
+const cpuPercent = cores => cores == null ? null : cores / (state.host.cpus || 1) * 100;
+
+function spark(values, color, {height = 26, max = null, second = null, secondColor = null, grid = false} = {}) {
+  const w = 100, h = height;
+  const all = second ? values.concat(second) : values;
+  const top = Math.max(max ?? 0, ...all, 1e-9);
+  const path = list => {
+    if (list.length < 2) return "";
+    const step = w / (Math.max(list.length, 30) - 1); const offset = w - step * (list.length - 1);
+    return list.map((v, i) => `${i ? "L" : "M"}${(offset + i * step).toFixed(2)},${(h - 1.5 - (v / top) * (h - 4)).toFixed(2)}`).join("");
+  };
+  const line = path(values), line2 = second ? path(second) : "";
+  const area = line ? `${line}L${w},${h}L${w - (w / (Math.max(values.length, 30) - 1)) * (values.length - 1)},${h}Z` : "";
+  const lines = grid ? [0.25, 0.5, 0.75].map(f => `<line x1="0" x2="100" y1="${(h * f).toFixed(1)}" y2="${(h * f).toFixed(1)}" stroke="var(--border)" stroke-width="1" vector-effect="non-scaling-stroke"/>`).join("") : "";
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${lines}
+    ${area ? `<path d="${area}" fill="${color}" fill-opacity=".13"/>` : ""}
+    ${line ? `<path d="${line}" fill="none" stroke="${color}" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>` : ""}
+    ${line2 ? `<path d="${line2}" fill="none" stroke="${secondColor}" stroke-width="1.6" stroke-dasharray="3 2" vector-effect="non-scaling-stroke"/>` : ""}
+  </svg>`;
+}
+
+/* Profile state helpers */
+const isRunning = p => p.state === "active";
+const busyJob = p => state.jobs.find(job => job.state === "running" && job.profile === p.profile);
+function statusPill(p) {
+  const job = busyJob(p);
+  if (job) return `<span class="pill busy"><span class="spinner"></span>${esc(BUSY[job.action] || "Working")}…</span>`;
+  if (p.state === "active") return `<span class="pill running"><span class="dot"></span>Running</span>`;
+  if (p.state === "activating") return `<span class="pill busy"><span class="spinner"></span>Booting…</span>`;
+  if (p.state === "deactivating") return `<span class="pill busy"><span class="spinner"></span>Stopping…</span>`;
+  if (p.state === "failed") return `<span class="pill failed"><span class="dot"></span>Failed</span>`;
+  return `<span class="pill stopped"><span class="dot"></span>Stopped</span>`;
+}
+function tags(p) {
+  const list = [];
+  list.push(p.headless ? `<span class="tag">${icon("ghost")}Headless</span>` : `<span class="tag cyan">${icon("window")}Window</span>`);
+  if (p.autostart) list.push(`<span class="tag green">${icon("bolt")}Autostart</span>`);
+  if (p.testing) list.push(p.reserved_by ? `<span class="tag amber">${icon("flask")}Claimed by ${esc(p.reserved_by)}</span>` : `<span class="tag violet">${icon("flask")}Testing${p.available ? " · free" : ""}</span>`);
+  if (p.disposable) list.push(`<span class="tag amber">${icon("trash")}Disposable</span>`);
+  if (p.imported_stock) list.push(`<span class="tag">Imported</span>`);
+  return list.join("");
+}
+function resolution(p) {
+  if (!p.height) return `${p.width} × work area`;
+  return `${p.width} × ${p.height}${p.orientation ? ` · ${p.orientation}` : ""}`;
+}
+function volumeText(p) {
+  if (p.volume_percent == null) return "—";
+  return p.muted || p.volume_percent === 0 ? "Muted" : `${p.volume_percent}%`;
+}
+
+/* Cards */
+const cards = new Map();
+function renderGrid() {
+  const grid = $("#grid");
+  const visible = state.profiles.filter(p =>
+    (filter === "all" || (filter === "running" ? p.state !== "inactive" : p.state === "inactive")) &&
+    (!query || p.profile.includes(query) || (p.adb_target || "").includes(query)));
+  if (!state.profiles.length) {
+    grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><img src="/icon.svg" alt=""><h3>No profiles yet</h3>
+      <p>Create an isolated Android instance. It gets its own data, IP address and ADB endpoint.</p>
+      <button class="btn primary" data-act="new">${icon("plus")}New profile</button></div>`;
+    cards.clear(); return;
+  }
+  if (grid.querySelector(".skeleton, .empty")) grid.innerHTML = "";
+  for (const [name, card] of cards) if (!state.profiles.some(p => p.profile === name)) { card.el.remove(); cards.delete(name); }
+  for (const p of state.profiles) {
+    let card = cards.get(p.profile);
+    if (!card) {
+      const el = document.createElement("article");
+      el.className = "card"; el.dataset.profile = p.profile;
+      el.innerHTML = `<div class="device"><div class="screen"><div class="placeholder"></div><img alt=""></div></div><div class="card-main"></div>`;
+      card = {el, sig: "", shot: 0}; cards.set(p.profile, card); grid.appendChild(el); observer.observe(el);
+    }
+    card.el.classList.toggle("hidden", !visible.includes(p));
+    updateCard(card, p);
+  }
+  // Keep config order.
+  state.profiles.forEach(p => grid.appendChild(cards.get(p.profile).el));
+}
+function updateCard(card, p) {
+  const el = card.el; const job = busyJob(p);
+  el.classList.toggle("running", isRunning(p));
+  const screen = $(".screen", el);
+  const w = p.width || 720, h = p.height || 1280;
+  screen.style.aspectRatio = `${w} / ${h}`;
+  screen.classList.toggle("booting", !!job && ["start", "restart"].includes(job.action) || p.state === "activating");
+  if (!isRunning(p)) { $("img", el).classList.remove("ready"); }
+  $(".placeholder", el).innerHTML = isRunning(p) ? `<div>${icon("power")}Loading screen…</div>`
+    : screen.classList.contains("booting") ? `<div>${icon("power")}Booting…</div>` : `<div>${icon("power")}Stopped</div>`;
+  const sig = JSON.stringify([p.state, p.headless, p.autostart, p.reserved_by, p.available, p.width, p.height, p.orientation, p.volume_percent, p.muted, p.adb_target, job && job.action]);
+  const main = $(".card-main", el);
+  if (sig !== card.sig) {
+    card.sig = sig;
+    const running = isRunning(p);
+    main.innerHTML = `
+      <div class="card-head">
+        <div class="card-title"><h3>${esc(p.profile)}</h3>
+          <div class="card-sub"><button class="copy" data-copy="${esc(p.adb_target)}" title="Copy ADB target">${esc(p.adb_target)}${icon("copy")}</button><span class="res">${esc(resolution(p))}</span></div>
+        </div>${statusPill(p)}
+      </div>
+      <div class="tags">${tags(p)}</div>
+      <div class="stats"></div>
+      <div class="card-foot">
+        ${running ? `
+          <button class="btn primary" data-act="attach" ${job ? "disabled" : ""}>${icon("front")}Bring to front</button>
+          <button class="btn icon" data-act="restart" title="Restart" ${job ? "disabled" : ""}>${icon("restart")}</button>
+          <button class="btn icon danger" data-act="stop" title="Stop" ${job ? "disabled" : ""}>${icon("stop")}</button>`
+        : `
+          <button class="btn primary" data-act="start" ${job || p.state !== "inactive" ? "disabled" : ""}>${icon("play")}Start</button>
+          <button class="btn" data-act="start-alt" ${job || p.state !== "inactive" ? "disabled" : ""}>${p.headless ? icon("window") + "In window" : icon("ghost") + "Headless"}</button>`}
+        <span class="meta" data-meta></span>
+      </div>`;
+  }
+  const stats = $(".stats", main);
+  const meta = $("[data-meta]", main);
+  if (isRunning(p) && p.stats) {
+    const hist = p.history || [];
+    const cpu = cpuPercent(p.stats.cpu_cores);
+    stats.className = "stats metrics";
+    stats.innerHTML = `
+      <div class="metric"><div class="head"><div class="label"><i style="background:${COLORS.cpu}"></i>CPU</div><div class="value">${cpu == null ? "—" : cpu.toFixed(cpu < 10 ? 1 : 0) + "%"}</div></div>${spark(hist.map(s => s.cpu), COLORS.cpu)}</div>
+      <div class="metric"><div class="head"><div class="label"><i style="background:${COLORS.mem}"></i>Memory</div><div class="value">${bytes(p.stats.memory)}</div></div>${spark(hist.map(s => s.mem), COLORS.mem)}</div>
+      <div class="metric"><div class="head"><div class="label"><i style="background:${COLORS.net}"></i>Net</div><div class="value" title="download">↓ ${esc(rate(p.stats.net_rx_rate))}</div></div>${spark(hist.map(s => s.rx), COLORS.net, {second: hist.map(s => s.tx), secondColor: "var(--blue)"})}</div>
+      <div class="metric"><div class="head"><div class="label"><i style="background:${COLORS.disk}"></i>Disk</div><div class="value">${esc(rate((p.stats.io_read_rate || 0) + (p.stats.io_write_rate || 0)))}</div></div>${spark(hist.map(s => s.rd + s.wr), COLORS.disk)}</div>`;
+    meta.innerHTML = `<span title="Uptime">⏱ ${duration(p.stats.uptime)}</span><span title="Media volume">${icon("volume").replace("<svg", '<svg style="width:13px;height:13px;display:inline;vertical-align:-2px"')} ${volumeText(p)}</span>`;
+  } else {
+    stats.className = "stats idle";
+    stats.innerHTML = `<div><span>Configured</span><b>${esc(resolution({...p, width: p.configured_width, height: p.configured_height, orientation: null}))}</b></div>
+      <div><span>Mode</span><b>${p.configured_headless ? "Headless" : "Window"}</b></div>`;
+    meta.textContent = "";
+  }
+}
+
+/* Screenshots */
+const visibleCards = new Set();
+const observer = new IntersectionObserver(entries => entries.forEach(e => e.isIntersecting ? visibleCards.add(e.target.dataset.profile) : visibleCards.delete(e.target.dataset.profile)));
+let shotsInFlight = 0;
+async function loadShot(profile, img, onDone) {
+  if (shotsInFlight >= 2) return;
+  shotsInFlight++;
+  try {
+    const response = await fetch(`/api/profiles/${profile}/screenshot`, {headers: {"X-Token": TOKEN}});
+    if (response.status === 200) {
+      const url = URL.createObjectURL(await response.blob());
+      const next = new Image();
+      next.onload = () => { const old = img.src; img.src = url; img.classList.add("ready"); if (old.startsWith("blob:")) URL.revokeObjectURL(old); };
+      next.src = url;
+    }
+  } catch (error) { /* keep the previous frame */ }
+  finally { shotsInFlight--; onDone && onDone(); }
+}
+function refreshShots() {
+  if (document.hidden) return;
+  const now = Date.now();
+  for (const p of state.profiles) {
+    const card = cards.get(p.profile);
+    if (!card || !isRunning(p) || !visibleCards.has(p.profile) || now - card.shot < 5000) continue;
+    card.shot = now; loadShot(p.profile, $(".screen img", card.el));
+  }
+  if (selected) {
+    const p = state.profiles.find(x => x.profile === selected); const img = $("#drawer .screen img");
+    if (p && isRunning(p) && img && now - (drawerShot || 0) > 2500) { drawerShot = now; loadShot(p.profile, img); }
+  }
+}
+let drawerShot = 0;
+
+/* Summary + banners */
+function renderSummary() {
+  const running = state.profiles.filter(isRunning);
+  const cores = running.reduce((sum, p) => sum + (p.stats?.cpu_cores || 0), 0);
+  const memory = running.reduce((sum, p) => sum + (p.stats?.memory || 0), 0);
+  const host = state.host;
+  $("#summary").innerHTML = `
+    <div class="chip-stat"><i style="background:var(--accent)"></i>Running <b>${running.length}/${state.profiles.length}</b></div>
+    <div class="chip-stat"><i style="background:var(--accent)"></i>CPU <b>${(cpuPercent(cores) || 0).toFixed(1)}%</b></div>
+    <div class="chip-stat"><i style="background:var(--violet)"></i>Android RAM <b>${bytes(memory)}</b></div>
+    <div class="chip-stat"><i style="background:var(--faint)"></i>Host free <b>${bytes(host.memory_available)}</b> / ${bytes(host.memory_total, 0)}</div>`;
+  $("#config-path").textContent = state.config || "";
+  $("#config-path").title = state.config || "";
+  const banners = [];
+  if (state.escalation && !state.escalation.passwordless) {
+    banners.push(`<div class="banner warn">${icon("warn")}<div><b>Privileged actions aren't pre-authorized.</b> Starting and stopping will
+      ${state.escalation.mode === "unavailable" ? "fail because neither sudo nor pkexec is available" : "ask for your password with " + esc(state.escalation.mode)}.
+      Run the installer once to authorize the root-owned helper: <code>curl -fsSL https://raw.githubusercontent.com/afzlwtu-2/waydroid-manager/main/install.sh | bash</code></div></div>`);
+  }
+  if (state.error) banners.push(`<div class="banner error">${icon("x")}<div><b>wmctl status failed.</b> ${esc(state.error)}</div></div>`);
+  $("#banners").innerHTML = banners.join("");
+  const active = state.jobs.filter(job => job.state === "running").length;
+  $("#activity-count").textContent = active; $("#activity-count").classList.toggle("hidden", !active);
+}
+
+/* Jobs → toasts */
+function trackJobs() {
+  for (const job of state.jobs) {
+    const before = seenJobs.get(job.id);
+    if (before === "running" && job.state !== "running") {
+      toast(job.state === "done" ? "ok" : "bad", `${job.profile}: ${job.action} ${job.state === "done" ? "finished" : "failed"}`, job.output);
+    }
+    seenJobs.set(job.id, job.state);
+  }
+  if (!$("#activity-panel").classList.contains("hidden")) renderActivity();
+}
+function toast(kind, title, text = "") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.innerHTML = `${icon(kind === "ok" ? "check" : kind === "bad" ? "x" : "pulse", "state-icon")}<div><b></b><p></p></div>`;
+  $("b", el).textContent = title; $("p", el).textContent = (text || "").split("\n").slice(-4).join("\n");
+  $("#toasts").appendChild(el);
+  setTimeout(() => { el.style.transition = "opacity .3s"; el.style.opacity = "0"; setTimeout(() => el.remove(), 300); }, kind === "bad" ? 9000 : 4500);
+}
+function renderActivity() {
+  const panel = $("#activity-panel");
+  panel.innerHTML = state.jobs.length ? state.jobs.map(job => `<div class="job"><header>
+      ${job.state === "running" ? '<span class="spinner" style="color:var(--amber)"></span>' : icon(job.state === "done" ? "check" : "x", "state-icon")}
+      <span>${esc(job.profile)} · ${esc(job.action)}</span><time>${ago(job.started)}</time></header>
+      ${job.output ? `<pre>${esc(job.output)}</pre>` : ""}</div>`).join("")
+    : `<div class="job muted">No actions yet.</div>`;
+}
+
+/* Actions */
+async function act(profile, action, body = {}, label = null) {
+  try {
+    const job = await post(`/api/profiles/${profile}/${action}`, body);
+    seenJobs.set(job.id, "running"); state.jobs.unshift(job);
+    toast("info", label || `${BUSY[action] || action} ${profile}…`);
+    render();
+  } catch (error) { toast("bad", `${profile}: ${action} failed`, error.message); }
+}
+function confirmDialog(title, text, okLabel = "Confirm") {
+  const dialog = $("#confirm-dialog");
+  $("#confirm-title").textContent = title; $("#confirm-text").textContent = text; $("#confirm-ok").textContent = okLabel;
+  dialog.showModal();
+  return new Promise(resolve => {
+    const done = value => { dialog.close(); $("#confirm-ok").onclick = $("#confirm-cancel").onclick = null; resolve(value); };
+    $("#confirm-ok").onclick = () => done(true); $("#confirm-cancel").onclick = () => done(false);
+  });
+}
+
+document.addEventListener("click", async event => {
+  const copy = event.target.closest("[data-copy]");
+  if (copy) { event.stopPropagation(); navigator.clipboard?.writeText(copy.dataset.copy); toast("ok", "Copied", copy.dataset.copy); return; }
+  const button = event.target.closest("[data-act]");
+  const card = event.target.closest(".card");
+  if (button) {
+    event.stopPropagation();
+    const name = button.closest("[data-profile]")?.dataset.profile || selected;
+    const p = state.profiles.find(x => x.profile === name);
+    const action = button.dataset.act;
+    if (action === "new") return openAdd();
+    if (!p) return;
+    if (action === "start") return act(name, "start");
+    if (action === "start-alt") return act(name, "start", {mode: p.headless ? "window" : "headless"});
+    if (action === "stop") { if (await confirmDialog(`Stop ${name}?`, "Android shuts down. Its data is kept.", "Stop")) act(name, "stop"); return; }
+    if (action === "restart") return act(name, "restart");
+    if (action === "attach") return act(name, "attach", {}, `Bringing ${name} to front…`);
+    if (action === "switch-mode") return act(name, "restart", {mode: p.headless ? "window" : "headless"});
+    return;
+  }
+  if (card) openDrawer(card.dataset.profile);
+});
+
+/* Drawer */
+function openDrawer(name, initialTab = "overview") { selected = name; tab = initialTab; drawerShot = 0; history.replaceState(null, "", `#/profile/${name}/${tab}`); renderDrawer(true); $("#drawer").classList.add("open"); $("#scrim").classList.add("open"); $("#drawer").setAttribute("aria-hidden", "false"); }
+function closeDrawer() { selected = null; history.replaceState(null, "", "/"); $("#drawer").classList.remove("open"); $("#scrim").classList.remove("open"); $("#drawer").setAttribute("aria-hidden", "true"); }
+$("#scrim").onclick = closeDrawer;
+const controls = {};
+function renderDrawer(full = false) {
+  const p = state.profiles.find(x => x.profile === selected);
+  const drawer = $("#drawer");
+  if (!p) { if (selected) closeDrawer(); return; }
+  if (full || drawer.dataset.profile !== p.profile || drawer.dataset.tab !== tab) {
+    drawer.dataset.profile = p.profile; drawer.dataset.tab = tab;
+    drawer.innerHTML = `
+      <div class="drawer-head">
+        <div style="flex:1;min-width:0"><div class="row" style="gap:10px"><h2>${esc(p.profile)}</h2><span data-pill></span></div>
+          <div class="card-sub"><span class="mono">${esc(p.instance)}</span>·<button class="copy" data-copy="${esc(p.adb_target)}">${esc(p.adb_target)}${icon("copy")}</button></div></div>
+        <button class="btn icon ghost" id="drawer-close" title="Close">${icon("close")}</button>
+      </div>
+      <nav class="tabs">${[["overview", "Overview"], ["controls", "Display & audio"], ["shell", "Shell"], ["logs", "Logs"], ["profile", "Profile"]]
+        .map(([id, label]) => `<button data-tab="${id}" class="${tab === id ? "on" : ""}">${label}</button>`).join("")}</nav>
+      <div class="drawer-body" data-body></div>`;
+    $("#drawer-close").onclick = closeDrawer;
+    $$(".tabs button", drawer).forEach(b => b.onclick = () => { tab = b.dataset.tab; history.replaceState(null, "", `#/profile/${p.profile}/${tab}`); renderDrawer(true); });
+    const body = $("[data-body]", drawer);
+    if (tab === "overview") body.innerHTML = overviewHTML(p);
+    if (tab === "controls") { body.innerHTML = controlsHTML(p); bindControls(p); }
+    if (tab === "shell") { body.innerHTML = shellHTML(p); bindShell(p); }
+    if (tab === "logs") { body.innerHTML = `<div class="row" style="margin-bottom:10px"><span class="muted">Last 200 journal lines for this profile's systemd service.</span><button class="btn" id="logs-refresh" style="margin-left:auto">${icon("restart")}Refresh</button></div><div class="console" id="logs">Loading…</div>`; loadLogs(p.profile); $("#logs-refresh").onclick = () => loadLogs(p.profile); }
+    if (tab === "profile") { body.innerHTML = profileHTML(p); bindProfile(p); }
+  }
+  $("[data-pill]", drawer).innerHTML = statusPill(p);
+  if (tab === "overview") updateOverview(p);
+}
+function overviewHTML(p) {
+  return `
+    <div class="hero">
+      <div class="device" style="${(p.width || 720) > (p.height || 1280) ? "width:280px" : ""}"><div class="screen" style="aspect-ratio:${p.width || 720}/${p.height || 1280}"><div class="placeholder"><div>${icon("power")}${isRunning(p) ? "Loading screen…" : "Stopped"}</div></div><img alt=""></div></div>
+      <div class="hero-side"><div class="quick" data-quick></div><div class="info" data-info></div></div>
+    </div>
+    <div class="charts" data-charts></div>`;
+}
+function updateOverview(p) {
+  const drawer = $("#drawer"); const job = busyJob(p); const running = isRunning(p);
+  const quick = $("[data-quick]", drawer);
+  const quickSig = JSON.stringify([p.state, p.headless, job && job.action]);
+  if (quick && quick.dataset.sig !== quickSig) {
+    quick.dataset.sig = quickSig;
+    quick.innerHTML = running ? `
+      <button class="btn primary" data-act="attach" ${job ? "disabled" : ""}>${icon("front")}Bring to front</button>
+      <button class="btn" data-act="switch-mode" ${job ? "disabled" : ""}>${p.headless ? icon("window") + "Open as window" : icon("ghost") + "Run headless"}</button>
+      <button class="btn" data-act="restart" ${job ? "disabled" : ""}>${icon("restart")}Restart</button>
+      <button class="btn danger" data-act="stop" ${job ? "disabled" : ""}>${icon("stop")}Stop</button>`
+    : `<button class="btn primary" data-act="start" ${job || p.state !== "inactive" ? "disabled" : ""}>${icon("play")}Start</button>
+       <button class="btn" data-act="start-alt" ${job || p.state !== "inactive" ? "disabled" : ""}>${p.headless ? icon("window") + "Start in window" : icon("ghost") + "Start headless"}</button>`;
+  }
+  const s = p.stats || {};
+  const info = $("[data-info]", drawer);
+  if (info) info.innerHTML = [
+    ["Mode", p.headless ? "Headless (Gamescope)" : "Native window"],
+    ["Display", running ? `${p.width}×${p.height}${p.rotation != null ? ` · ${p.rotation}°` : ""}` : resolution({...p, width: p.configured_width, height: p.configured_height})],
+    ["Volume", volumeText(p)], ["Uptime", running ? duration(s.uptime) : "—"],
+    ["Processes", s.pids ?? "—"], ["Memory peak", bytes(s.memory_peak)],
+    ["Address", (p.address || "—").split("/")[0]], ["Testing", p.testing ? (p.reserved_by ? `claimed by ${p.reserved_by}` : p.available ? "available" : "in pool") : "no"],
+  ].map(([k, v]) => `<div><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
+  const charts = $("[data-charts]", drawer);
+  if (!charts) return;
+  if (!running || !p.stats) { charts.innerHTML = `<div class="chart" style="grid-column:1/-1;text-align:center;color:var(--muted);padding:28px">Start the profile to see live CPU, memory, network and disk usage.</div>`; return; }
+  const h = p.history || [];
+  const cpu = cpuPercent(s.cpu_cores);
+  charts.innerHTML = `
+    <div class="chart"><header><span>CPU</span><b>${cpu == null ? "—" : cpu.toFixed(1) + "%"}</b></header>${spark(h.map(x => cpuPercent(x.cpu)), COLORS.cpu, {height: 60, grid: true})}<div class="legend"><span>${(s.cpu_cores ?? 0).toFixed(2)} of ${state.host.cpus} cores</span></div></div>
+    <div class="chart"><header><span>Memory</span><b>${bytes(s.memory)}</b></header>${spark(h.map(x => x.mem), COLORS.mem, {height: 60, grid: true})}<div class="legend"><span>peak ${bytes(s.memory_peak)}</span><span>${s.memory && state.host.memory_total ? (s.memory / state.host.memory_total * 100).toFixed(1) + "% of host" : ""}</span></div></div>
+    <div class="chart"><header><span>Network</span><b>↓ ${rate(s.net_rx_rate)}</b></header>${spark(h.map(x => x.rx), COLORS.net, {height: 60, grid: true, second: h.map(x => x.tx), secondColor: "var(--blue)"})}<div class="legend"><span><i style="background:var(--cyan)"></i>down ${rate(s.net_rx_rate)}</span><span><i style="background:var(--blue)"></i>up ${rate(s.net_tx_rate)}</span><span>total ↓${bytes(s.net_rx)} ↑${bytes(s.net_tx)}</span></div></div>
+    <div class="chart"><header><span>Disk I/O</span><b>${rate((s.io_read_rate || 0) + (s.io_write_rate || 0))}</b></header>${spark(h.map(x => x.rd), COLORS.disk, {height: 60, grid: true, second: h.map(x => x.wr), secondColor: "var(--red)"})}<div class="legend"><span><i style="background:var(--amber)"></i>read ${rate(s.io_read_rate)}</span><span><i style="background:var(--red)"></i>write ${rate(s.io_write_rate)}</span></div></div>`;
+}
+
+function controlsHTML(p) {
+  const c = controls[p.profile] ||= {mode: p.headless ? "headless" : "window", width: p.configured_width || p.width, height: p.configured_height ?? p.height, orientation: "", volume: p.volume_percent ?? 50, mute: !!p.muted};
+  const running = isRunning(p);
+  return `
+    <section class="block"><h4>Display mode</h4>
+      <div class="segmented" data-mode><button data-v="headless" class="${c.mode === "headless" ? "on" : ""}">${"Headless"}</button><button data-v="window" class="${c.mode === "window" ? "on" : ""}">Window</button></div>
+      <p class="muted" style="margin:8px 0 0;font-size:12.5px">Headless profiles run on a private Gamescope display; use <b>Bring to front</b> to view them. Window profiles open a native Wayland window.</p>
+    </section>
+    <section class="block"><h4>Resolution</h4>
+      <div class="presets" data-presets>${PRESETS.map(x => `<button class="preset ${x.w === +c.width && x.h === +c.height ? "on" : ""}" data-w="${x.w}" data-h="${x.h}"><b>${x.name}</b><span>${x.h ? `${x.w}×${x.h}` : `${x.w}×auto`}</span></button>`).join("")}</div>
+      <div class="row" style="margin-top:12px">
+        <div class="field"><label>Width</label><input type="number" min="1" max="9999" data-w value="${esc(c.width)}"></div>
+        <div class="field"><label>Height <span class="muted">(0 = work area)</span></label><input type="number" min="0" max="9999" data-h value="${esc(c.height)}"></div>
+        <div class="field"><label>Orientation</label><select data-orient><option value="">As entered</option><option value="portrait" ${c.orientation === "portrait" ? "selected" : ""}>Portrait</option><option value="landscape" ${c.orientation === "landscape" ? "selected" : ""}>Landscape</option></select></div>
+      </div>
+    </section>
+    <section class="block"><h4>Media volume</h4>
+      <div class="volume">${icon("volume").replace("<svg", '<svg style="width:18px;height:18px;color:var(--muted)"')}<input type="range" min="0" max="100" step="1" data-vol value="${c.mute ? 0 : c.volume}"><output data-vol-out>${c.mute ? "Muted" : c.volume + "%"}</output>
+        <button class="btn" data-mute>${c.mute ? "Unmute" : "Mute"}</button>${running ? `<button class="btn" data-apply-vol>Apply now</button>` : ""}</div>
+    </section>
+    <div class="row" style="justify-content:flex-end;gap:8px;border-top:1px solid var(--border);padding-top:16px">
+      <span class="muted" style="margin-right:auto;font-size:12.5px">${running ? "Applies the display settings with a restart. Android data is kept." : "These settings apply to this boot only."}</span>
+      <button class="btn primary" data-apply ${busyJob(p) || (!running && p.state !== "inactive") ? "disabled" : ""}>${icon(running ? "restart" : "play")}${running ? "Restart with settings" : "Start with settings"}</button>
+    </div>
+    <section class="block" style="margin-top:24px"><h4>Startup</h4>
+      <div class="switch"><div><b>Start automatically</b><p>${p.headless ? "Starts with your user session (or at boot with lingering)." : "Starts when your desktop session starts."} Uses a systemd user unit.</p></div>
+        <label class="toggle"><input type="checkbox" data-autostart ${p.autostart ? "checked" : ""}><span></span></label></div>
+    </section>`;
+}
+function bindControls(p) {
+  const root = $("#drawer"); const c = controls[p.profile];
+  $$("[data-mode] button", root).forEach(b => b.onclick = () => { c.mode = b.dataset.v; $$("[data-mode] button", root).forEach(x => x.classList.toggle("on", x === b)); });
+  $$("[data-presets] .preset", root).forEach(b => b.onclick = () => { c.width = +b.dataset.w; c.height = +b.dataset.h; $("[data-w]", root).value = c.width; $("[data-h]", root).value = c.height; $$("[data-presets] .preset", root).forEach(x => x.classList.toggle("on", x === b)); });
+  $("[data-w]", root).oninput = e => { c.width = e.target.value; };
+  $("[data-h]", root).oninput = e => { c.height = e.target.value; };
+  $("[data-orient]", root).onchange = e => { c.orientation = e.target.value; };
+  const out = $("[data-vol-out]", root);
+  $("[data-vol]", root).oninput = e => { c.volume = +e.target.value; c.mute = c.volume === 0; out.textContent = c.mute ? "Muted" : `${c.volume}%`; $("[data-mute]", root).textContent = c.mute ? "Unmute" : "Mute"; };
+  $("[data-mute]", root).onclick = () => { c.mute = !c.mute; if (!c.mute && !c.volume) c.volume = 50; $("[data-vol]", root).value = c.mute ? 0 : c.volume; out.textContent = c.mute ? "Muted" : `${c.volume}%`; $("[data-mute]", root).textContent = c.mute ? "Unmute" : "Mute"; if (isRunning(p)) act(p.profile, "volume", c.mute ? {mute: true} : {percent: c.volume}, c.mute ? `Muting ${p.profile}…` : `Volume ${c.volume}%…`); };
+  const applyVol = $("[data-apply-vol]", root);
+  if (applyVol) applyVol.onclick = () => act(p.profile, "volume", c.mute ? {mute: true} : {percent: c.volume}, `Setting ${p.profile} volume…`);
+  $("[data-apply]", root).onclick = () => act(p.profile, isRunning(p) ? "restart" : "start",
+    {mode: c.mode, width: c.width, height: c.height, orientation: c.orientation || null, ...(c.mute ? {mute: true} : {volume: c.volume})});
+  $("[data-autostart]", root).onchange = e => act(p.profile, e.target.checked ? "enable" : "disable", {});
+}
+
+function shellHTML(p) {
+  const running = isRunning(p);
+  return `
+    <div class="snippets">${["getprop ro.build.version.release", "wm size", "dumpsys battery | head -12", "pm list packages -3", "su -c id", "ip -4 addr show eth0", "df -h /data", "top -b -n 1 | head -15"]
+      .map(cmd => `<button data-snippet="${esc(cmd)}">${esc(cmd)}</button>`).join("")}</div>
+    <div class="console" id="console">${shellLog[p.profile] || (running ? `<span class="muted">Commands run with <b>adb shell</b> on ${esc(p.adb_target)}. Prefix with <b>su -c</b> for root.</span>\n` : `<span class="err">Start the profile to use its shell.</span>\n`)}</div>
+    <form class="console-input" id="shell-form"><input id="shell-input" placeholder="${running ? "Type an Android shell command and press Enter" : "Profile is stopped"}" ${running ? "" : "disabled"} autocomplete="off"><button class="btn primary" ${running ? "" : "disabled"}>Run</button></form>`;
+}
+function bindShell(p) {
+  const out = $("#console"); const input = $("#shell-input");
+  const history = shellHistory[p.profile] ||= []; let index = history.length;
+  out.scrollTop = out.scrollHeight;
+  $$("[data-snippet]").forEach(b => b.onclick = () => { input.value = b.dataset.snippet; input.focus(); });
+  input.onkeydown = e => {
+    if (e.key === "ArrowUp" && index > 0) { input.value = history[--index]; e.preventDefault(); }
+    if (e.key === "ArrowDown") { index = Math.min(history.length, index + 1); input.value = history[index] || ""; e.preventDefault(); }
+  };
+  $("#shell-form").onsubmit = async e => {
+    e.preventDefault();
+    const command = input.value.trim(); if (!command) return;
+    history.push(command); index = history.length; input.value = ""; input.disabled = true;
+    out.insertAdjacentHTML("beforeend", `<span class="cmd">$ ${esc(command)}</span>\n`);
+    try {
+      const result = await post(`/api/profiles/${p.profile}/shell`, {command});
+      out.insertAdjacentHTML("beforeend", `${result.status ? `<span class="err">${esc(result.output || `exit ${result.status}`)}</span>` : esc(result.output)}\n`);
+    } catch (error) { out.insertAdjacentHTML("beforeend", `<span class="err">${esc(error.message)}</span>\n`); }
+    shellLog[p.profile] = out.innerHTML; input.disabled = false; input.focus(); out.scrollTop = out.scrollHeight;
+  };
+}
+async function loadLogs(profile) {
+  const box = $("#logs"); if (!box) return; box.textContent = "Loading…";
+  try { const result = await api(`/api/profiles/${profile}/logs`); box.textContent = result.text || "No journal entries."; box.scrollTop = box.scrollHeight; }
+  catch (error) { box.textContent = error.message; }
+}
+function profileHTML(p) {
+  return `
+    <section class="block"><h4>Details</h4><div class="info">${[
+      ["Profile", p.profile], ["Instance ID", p.instance], ["ADB target", p.adb_target], ["Guest address", p.address],
+      ["Bridge", p.bridge], ["Host port", p.stats?.port || "—"], ["Android data", p.data_dir], ["Writable overlay", p.overlay_dir],
+      ["Configured size", `${p.configured_width} × ${p.configured_height || "work area"}`], ["Configured mode", p.configured_headless ? "Headless" : "Window"],
+      ["Testing pool", p.testing ? "Yes" : "No"], ["Disposable", p.disposable ? "Yes" : "No"],
+    ].map(([k, v]) => `<div><span>${esc(k)}</span><b class="${/data|overlay|Bridge|ADB|address|port/i.test(k) ? "mono" : ""}">${esc(v ?? "—")}</b></div>`).join("")}</div></section>
+    <section class="block"><h4>Rename</h4>
+      <form class="row" id="rename-form"><div class="field"><input type="text" id="rename-input" value="${esc(p.profile)}" pattern="[a-z][a-z0-9-]{0,31}" required></div><button class="btn">Rename</button></form>
+      <p class="muted" style="font-size:12.5px;margin:8px 0 0">Keeps Android data, the instance ID and the ADB address.</p></section>
+    <section class="block"><h4>Danger zone</h4>
+      <div class="switch"><div><b>Delete profile</b><p>${p.disposable ? "Removes the profile and all of its Android data. Stop it first." : "Only disposable profiles can be deleted. Persistent profiles keep their data."}</p></div>
+        <button class="btn danger" id="delete-profile" ${p.disposable && p.state === "inactive" ? "" : "disabled"}>${icon("trash")}Delete</button></div></section>`;
+}
+function bindProfile(p) {
+  $("#rename-form").onsubmit = e => { e.preventDefault(); const next = $("#rename-input").value.trim(); if (next && next !== p.profile) { act(p.profile, "rename", {new_name: next}); selected = next; } };
+  $("#delete-profile").onclick = async () => { if (await confirmDialog(`Delete ${p.profile}?`, "The profile and all of its Android data are removed permanently.", "Delete")) { act(p.profile, "delete"); closeDrawer(); } };
+}
+
+/* New profile */
+let addMode = "headless";
+function openAdd() {
+  const form = $("#add-form"); form.reset(); addMode = "headless";
+  $$("#add-mode button").forEach(b => b.classList.toggle("on", b.dataset.v === "headless"));
+  $("#add-presets").innerHTML = PRESETS.map((x, i) => `<button type="button" class="preset ${i === 0 ? "on" : ""}" data-w="${x.w}" data-h="${x.h}"><b>${x.name}</b><span>${x.h ? `${x.w}×${x.h}` : `${x.w}×auto`}</span></button>`).join("");
+  $$("#add-presets .preset").forEach(b => b.onclick = () => { $("#add-width").value = b.dataset.w; $("#add-height").value = b.dataset.h; $$("#add-presets .preset").forEach(x => x.classList.toggle("on", x === b)); });
+  $("#add-width").value = 720; $("#add-height").value = 1280;
+  $("#add-dialog").showModal(); $("#add-name").focus();
+}
+$$("#add-mode button").forEach(b => b.onclick = () => { addMode = b.dataset.v; $$("#add-mode button").forEach(x => x.classList.toggle("on", x === b)); });
+$("#add-import").onchange = e => { ["#add-testing", "#add-disposable"].forEach(id => { $(id).disabled = e.target.checked; if (e.target.checked) $(id).checked = false; }); };
+$("#add-form").onsubmit = async e => {
+  if (e.submitter?.value !== "ok") return;
+  e.preventDefault();
+  const body = {name: $("#add-name").value.trim(), width: +$("#add-width").value, height: +$("#add-height").value,
+    headless: addMode === "headless", testing: $("#add-testing").checked, disposable: $("#add-disposable").checked,
+    address: $("#add-address").value.trim(), adb_public_key: $("#add-key").value.trim(), import_stock: $("#add-import").checked};
+  try { const job = await post("/api/profiles", body); seenJobs.set(job.id, "running"); $("#add-dialog").close(); toast("info", body.import_stock ? `Importing ${body.name}…` : `Creating ${body.name}…`); }
+  catch (error) { toast("bad", "Couldn't create the profile", error.message); }
+};
+$("#new-profile").onclick = openAdd;
+
+/* Doctor */
+async function runDoctor() {
+  $("#doctor-summary").textContent = "Checking host prerequisites…"; $("#doctor-checks").innerHTML = `<div class="skeleton" style="height:120px"></div>`;
+  try {
+    const result = await api("/api/doctor");
+    const bad = result.checks.filter(c => !c.ok).length;
+    $("#doctor-summary").textContent = bad ? `${bad} check${bad > 1 ? "s" : ""} need attention.` : `All ${result.checks.length} checks passed. Your host is ready.`;
+    $("#doctor-checks").innerHTML = result.checks.map(c => `<div class="check ${c.ok ? "ok" : "bad"}">${icon(c.ok ? "check" : "x")}<span>${esc(c.detail)}</span></div>`).join("") + (result.error ? `<div class="check bad">${icon("x")}<span>${esc(result.error)}</span></div>` : "");
+  } catch (error) { $("#doctor-summary").textContent = error.message; $("#doctor-checks").innerHTML = ""; }
+}
+$("#doctor").onclick = () => { $("#doctor-dialog").showModal(); runDoctor(); };
+$("#doctor-rerun").onclick = runDoctor;
+$("#doctor-close").onclick = () => $("#doctor-dialog").close();
+
+/* Toolbar, theme, activity */
+$$("#filter button").forEach(b => b.onclick = () => { filter = b.dataset.filter; $$("#filter button").forEach(x => x.classList.toggle("on", x === b)); renderGrid(); });
+$("#search").oninput = e => { query = e.target.value.trim().toLowerCase(); renderGrid(); };
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  $("#theme use").setAttribute("href", theme === "light" ? "#i-moon" : "#i-sun");
+  try { localStorage.setItem("wm-theme", theme); } catch (error) { /* private mode */ }
+}
+let savedTheme = null; try { savedTheme = localStorage.getItem("wm-theme"); } catch (error) { /* private mode */ }
+const urlTheme = ["dark", "light"].includes(params.get("theme")) ? params.get("theme") : null;
+applyTheme(urlTheme || savedTheme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
+$("#theme").onclick = () => applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+$("#activity").onclick = event => { event.stopPropagation(); const panel = $("#activity-panel"); panel.classList.toggle("hidden"); renderActivity(); };
+document.addEventListener("click", event => { if (!event.target.closest("#activity-panel, #activity")) $("#activity-panel").classList.add("hidden"); });
+document.addEventListener("keydown", event => { if (event.key === "Escape" && selected && !document.querySelector("dialog[open]")) closeDrawer(); });
+
+/* Main loop */
+function render() { renderSummary(); renderGrid(); if (selected) renderDrawer(); }
+let failures = 0, firstLoad = true;
+async function poll() {
+  try {
+    state = await api("/api/state"); failures = 0;
+    if (firstLoad) {
+      firstLoad = false;
+      const link = location.hash.match(/^#\/profile\/([a-z][a-z0-9-]*)(?:\/(overview|controls|shell|logs|profile))?$/);
+      if (link && state.profiles.some(p => p.profile === link[1])) openDrawer(link[1], link[2] || "overview");
+    }
+    trackJobs(); render(); refreshShots();
+  } catch (error) {
+    if (++failures === 3) toast("bad", "Lost connection to wmctl ui", error.message);
+    $("#banners").innerHTML = `<div class="banner error">${icon("x")}<div><b>Can't reach the dashboard server.</b> ${esc(error.message)}</div></div>`;
+  }
+  setTimeout(poll, document.hidden ? 6000 : 2000);
+}
+poll();
+</script>
+</body>
+</html>

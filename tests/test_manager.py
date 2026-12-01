@@ -904,5 +904,103 @@ class HelperTests(unittest.TestCase):
             self.assertIsNone(next(wmruntime.escalation_modes(), None))
 
 
+class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        import wmui
+        self.wmui = wmui
+        with patch("wmui.Dashboard.describe_escalation", return_value={"mode": "test", "passwordless": True}):
+            self.dashboard = wmui.Dashboard(ROOT / "profiles.toml")
+        self.submitted = []
+        self.dashboard.submit = lambda profile, action, argv, **kw: self.submitted.append((action, argv, kw)) or {}
+
+    def test_actions_map_to_validated_wmctl_arguments(self):
+        board = self.dashboard
+        board.action("phone", "start", {"mode": "window", "width": 1080, "height": 0,
+                                        "orientation": "portrait", "volume": 40})
+        board.action("phone", "restart", {"mode": "headless", "mute": True})
+        board.action("phone", "attach", {})
+        board.action("phone", "enable", {"now": True})
+        board.action("phone", "volume", {"mute": True})
+        board.add({"name": "tab", "width": 1280, "height": 800, "headless": False, "testing": True,
+                   "disposable": True})
+        board.add({"name": "home", "import_stock": True, "testing": True})
+        self.assertEqual([argv for _, argv, _ in self.submitted], [
+            ["start", "phone", "--window", "--width", "1080", "--height", "0", "--orientation", "portrait",
+             "--volume", "40"],
+            ["restart", "phone", "--headless", "--mute"],
+            ["attach", "phone"], ["enable", "phone", "--now"], ["volume", "phone", "--mute"],
+            ["add", "tab", "--width", "1280", "--height", "800", "--window", "--testing", "--disposable"],
+            ["import-stock", "home", "--width", "1280", "--height", "720", "--headless"],
+        ])
+        self.assertTrue(self.submitted[2][2].get("detach"))
+        for call in (lambda: board.action("phone", "start", {"width": 0}),
+                     lambda: board.action("phone", "volume", {"percent": 101}),
+                     lambda: board.action("phone", "rename", {"new_name": "Bad Name"}),
+                     lambda: board.action("phone", "format", {}),
+                     lambda: board.add({"name": "--config"})):
+            with self.assertRaises(ValueError):
+                call()
+
+    def test_cgroup_counters_and_bridge_ports(self):
+        with TemporaryDirectory() as temporary:
+            group = Path(temporary) / "system.slice/wmctl-1000-wma.service"
+            group.mkdir(parents=True)
+            (group / "cpu.stat").write_text("usage_usec 2500000\nuser_usec 2000000\n")
+            (group / "memory.current").write_text("1073741824\n")
+            (group / "pids.current").write_text("812\n")
+            (group / "io.stat").write_text("259:0 rbytes=4096 wbytes=8192 rios=1\n8:0 rbytes=10 wbytes=0\n")
+            real = Path
+
+            def fake_path(*parts):
+                if parts and str(parts[0]) == "/sys/fs/cgroup":
+                    return real(temporary)
+                return real(*parts)
+
+            with patch("wmui.Path", side_effect=fake_path):
+                counters = self.wmui.read_cgroup("/system.slice/wmctl-1000-wma.service")
+        self.assertEqual(counters["cpu_usec"], 2500000)
+        self.assertEqual(counters["memory"], 1073741824)
+        self.assertIsNone(counters["memory_peak"])
+        self.assertEqual((counters["io_read"], counters["io_write"], counters["pids"]), (4106, 8192, 812))
+        self.assertEqual(self.wmui.guest_mac("192.168.233.11/24"), "02:00:c0:a8:e9:0b")
+        fdb = json.dumps([{"mac": "02:00:C0:A8:E9:0B", "ifname": "vethAbc"},
+                          {"mac": "aa:bb:cc:dd:ee:ff", "ifname": "wmbr1"}])
+        with patch("shutil.which", return_value="/usr/bin/bridge"), \
+                patch("wmui.Path.exists", return_value=True), \
+                patch("subprocess.run", return_value=Mock(stdout=fdb)):
+            self.assertEqual(self.wmui.bridge_ports({"wmbr1"}), {"02:00:c0:a8:e9:0b": "vethAbc"})
+
+    def test_server_requires_token_and_local_host_header(self):
+        import http.client
+        import threading
+        self.wmui.Handler.dashboard = self.dashboard
+        self.dashboard.snapshot = lambda: {"profiles": []}
+        server = self.wmui.ThreadingHTTPServer(("127.0.0.1", 0), self.wmui.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        try:
+            def request(path, headers, method="GET", body=None):
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                connection.request(method, path, body=body, headers=headers)
+                response = connection.getresponse()
+                response.read()
+                return response.status
+            host = {"Host": f"127.0.0.1:{port}"}
+            token = {"X-Token": self.dashboard.token}
+            self.assertEqual(request("/api/state", host), 403)
+            self.assertEqual(request("/api/state", {**host, "X-Token": "wrong"}), 403)
+            self.assertEqual(request("/api/state", {"Host": f"attacker.test:{port}", **token}), 421)
+            self.assertEqual(request("/api/state", {**host, **token}), 200)
+            self.assertEqual(request("/", host), 403)
+            self.assertEqual(request(f"/?token={self.dashboard.token}", host), 200)
+            self.assertEqual(request("/api/profiles/phone/stop", {**host, **token, "Content-Type": "text/plain"},
+                                     "POST", "{}"), 400)
+            self.assertEqual(request("/api/profiles/phone/stop", {**host, **token, "Content-Type": "application/json"},
+                                     "POST", "{}"), 202)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

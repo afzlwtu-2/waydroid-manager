@@ -22,6 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/afzlwtu-2/waydroid-manager/main/ins
 [Features](#-features) •
 [Installation](#-installation) •
 [Quick start](#-quick-start) •
+[Dashboard](#-dashboard) •
 [Networking](#-networking) •
 [systemd](#start-profiles-at-boot-with-systemd) •
 [MCP](#mcp-server-for-ai-agents) •
@@ -39,7 +40,12 @@ for app testing, CI, game multi-accounting, automation, or parallel AI-agent wor
 and gives every profile its own writable overlay, `/data`, Binder devices, network address and systemd service.
 
 You don't hand-edit LXC configs, bridges, `iptables`/`nftables` rules or DHCP. `wmctl` creates and
-tears down all of the networking and interfaces itself, supervised by systemd.
+tears down all of the networking and interfaces itself, supervised by systemd. Manage everything from the
+**dashboard** (`wmctl ui`) or the command line.
+
+<p align="center">
+  <img src="docs/screenshots/dashboard-dark.png" alt="Waydroid Manager dashboard showing two running Android instances with live screens, CPU, memory, network and disk usage" width="100%">
+</p>
 
 ```console
 $ wmctl start phone && wmctl start tablet
@@ -55,6 +61,7 @@ tablet   active (running)   192.168.233.11:5555   1280x800 landscape   media 0% 
 
 | | Feature | What you get |
 | --- | --- | --- |
+| 🖥️ | **Beautiful dashboard** | `wmctl ui` shows every instance with a live screen, state, CPU, memory, network and disk charts. Start, stop, restart, bring to front, switch between headless and window, change resolution and volume, toggle autostart, run shell commands and read logs. |
 | 🧩 | **Multiple Waydroid instances** | Run any number of Android profiles at once, each with isolated `/data`, overlays, Binder devices and LXC container. |
 | 🌐 | **Automatic networking** | A managed Linux bridge, nftables firewall, `dnsmasq` DHCP with static leases and `slirp4netns` NAT. Each profile gets a fixed IP and the profiles can reach each other. |
 | 🔑 | **No passwordless sudo needed** | A small root-owned helper is the only privileged entry point. The installer authorizes just that helper through a scoped sudo or polkit rule, so you don't need general passwordless sudo. |
@@ -233,6 +240,7 @@ wmctl delete scratch                                   # disposable profiles onl
 
 | Command | Purpose |
 | --- | --- |
+| `wmctl ui [--browser\|--no-open]` | Open the dashboard |
 | `wmctl doctor [PROFILE]` | Check host prerequisites without starting anything |
 | `wmctl plan [PROFILE]` | Show addresses, resolutions and paths as JSON |
 | `wmctl status [PROFILE] [--json]` | Runtime state, live resolution, orientation, volume, ADB target, autostart |
@@ -248,6 +256,41 @@ wmctl delete scratch                                   # disposable profiles onl
 | `wmctl volume PROFILE [PERCENT\|--mute]` | Read or set Android media volume |
 | `wmctl adb\|shell PROFILE ...` | ADB or Android shell against a profile |
 | `wmctl mcp --testing AGENT\|--profile PROFILE` | Serve MCP tools over stdio |
+
+## 📊 Dashboard
+
+```sh
+wmctl ui                # opens an app window (Chromium-based browser) or your default browser
+wmctl ui --browser      # always use the default browser
+wmctl ui --no-open      # just print the URL
+```
+
+After installing, the dashboard is also in your app menu as **Waydroid Manager**.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/instance-overview.png" alt="Instance detail with live screen and CPU, memory, network and disk I/O charts"></td>
+<td width="50%"><img src="docs/screenshots/display-settings-light.png" alt="Display and audio settings: headless or window mode, resolution presets, orientation, volume and autostart"></td>
+</tr>
+</table>
+
+Everything the CLI can do is available here:
+
+| Area | What you can do |
+| --- | --- |
+| **Instances** | Live screen preview, state (running, booting, stopping, failed), ADB target with copy, resolution and orientation, mode, testing claims, disposable and autostart badges. Filter and search. |
+| **Resource usage** | Per instance: CPU (% of host and cores), memory (current and peak), network down/up, disk read/write, processes and uptime, with 3-minute history charts. Host summary in the header. |
+| **Control** | Start, stop, restart, **bring to front** (raise the window or open a scrcpy viewer for a headless instance), and switch between headless and window. |
+| **Display & audio** | Resolution presets or custom size, orientation, media volume and mute (applied live), start or restart with those settings. |
+| **Startup** | Toggle systemd autostart per instance. |
+| **Shell & logs** | Run `adb shell` commands (with `su -c` for root) from a console with history and snippets, and read the systemd journal. |
+| **Profiles** | Create profiles with device presets, testing pool and disposable options, import your stock Waydroid, rename, and delete disposable profiles. |
+| **Health check** | Run `wmctl doctor` and see every prerequisite. |
+
+The dashboard server listens on `127.0.0.1` only, needs a random per-launch token, rejects foreign `Host`
+headers, and runs every action through `wmctl`. Resource numbers come from each instance's systemd cgroup
+and bridge port, so reading them needs no root. It stops on its own after 15 minutes without an open
+dashboard (`--idle-exit SECONDS`, `0` keeps it running).
 
 ## 🌐 Networking
 
