@@ -1,4 +1,4 @@
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 from ipaddress import IPv4Address, IPv4Network
@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import tomllib
 import unittest
 from unittest.mock import Mock, PropertyMock, patch
@@ -113,7 +114,8 @@ class ProfileTests(unittest.TestCase):
             stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {calls}\n")
             stub.chmod(0o755)
             env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}",
-                       XDG_CONFIG_HOME=str(directory / "config"))
+                       XDG_CONFIG_HOME=str(directory / "config"),
+                       XDG_STATE_HOME=str(directory / "state"))
             units = directory / "config/systemd/user"
 
             enabled = run(ROOT / "wmctl", "--config", config, "enable", "agent-2", "--now", env=env)
@@ -201,6 +203,7 @@ class DisposableTests(unittest.TestCase):
         self.config = self.root / "profiles.toml"
         self.original = (ROOT / "profiles.toml").read_text()
         self.cli = runpy.run_path(str(ROOT / "wmctl"))
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}))
         self.enterContext(patch("wmlease.lock_path", side_effect=lambda name: self.root / f"{name}.lock"))
         self.config.write_text(self.original)
 
@@ -312,6 +315,84 @@ class DisposableTests(unittest.TestCase):
                 self.cli["delete_profile"](self.config, "rok", testing_only=False, force=True)
         self.assertEqual(self.config.read_text(), before)
 
+    def test_idle_disposable_is_auto_deleted_after_two_hours_on_next_wmctl_command(self):
+        self.config.write_text((ROOT / "profiles.toml").read_text().split("[profiles.claude-circuit]", 1)[0])
+        profile = self.add_disposable()
+        idle_file = wmruntime.disposable_idle_path(profile.backend)
+        self.assertTrue(idle_file.is_file())
+        created_at = wmruntime.read_disposable_activity(profile.backend)
+        self.assertIsNotNone(created_at)
+
+        # Under 2 hours: next wmctl command keeps the disposable profile.
+        with patch("os.getuid", return_value=1000), \
+                patch("wmruntime.systemd_status", return_value=("inactive", "dead", None)), \
+                patch("wmruntime.delete_disposable_state") as remove, \
+                patch("time.time", return_value=created_at + wmruntime.DISPOSABLE_IDLE_SECONDS - 1), \
+                patch.object(sys, "argv", ["wmctl", "--config", str(self.config), "status", "--json"]), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.cli["main"](), 0)
+        remove.assert_not_called()
+        self.assertIn(profile.name, {row["profile"] for row in json.loads(out.getvalue())})
+
+        # At or beyond 2 hours stopped: next wmctl command auto-deletes it cleanly without corrupting JSON stdout.
+        with patch("os.getuid", return_value=1000), \
+                patch("wmruntime.systemd_status", return_value=("inactive", "dead", None)), \
+                patch("wmruntime.delete_disposable_state") as remove, \
+                patch("time.time", return_value=created_at + wmruntime.DISPOSABLE_IDLE_SECONDS + 1), \
+                patch.object(sys, "argv", ["wmctl", "--config", str(self.config), "status", "--json"]), \
+                redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.cli["main"](), 0)
+        remove.assert_called_once_with(profile.backend)
+        self.assertFalse(idle_file.exists())
+        self.assertIn(profile.name, err.getvalue())
+        self.assertNotIn(profile.name, {row["profile"] for row in json.loads(out.getvalue())})
+        _, remaining = self.cli["load_profiles"](self.config)
+        self.assertNotIn(profile.name, remaining)
+
+    def test_active_or_reserved_disposable_refreshes_idle_timer_and_is_not_deleted(self):
+        self.config.write_text((ROOT / "profiles.toml").read_text().split("[profiles.claude-circuit]", 1)[0])
+        first = self.add_disposable()
+        result = run(ROOT / "wmctl", "--config", self.config, "add", "agent-other", "--disposable", "--testing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, profiles = self.cli["load_profiles"](self.config)
+        second = profiles["agent-other"]
+
+        now = float(int(time.time()))
+        stale = now - wmruntime.DISPOSABLE_IDLE_SECONDS - 600
+        wmruntime.record_disposable_activity(first.backend, stale)
+        wmruntime.record_disposable_activity(second.backend, stale)
+
+        reservation = wmlease.reserve(second.instance, "agy")
+        self.addCleanup(os.close, reservation)
+
+        def fake_status(instance):
+            if instance.name == first.instance:
+                return ("active", "running", first.adb_target)
+            return ("inactive", "dead", None)
+
+        with patch("wmruntime.systemd_status", side_effect=fake_status), \
+                patch("wmruntime.delete_disposable_state") as remove:
+            deleted = self.cli["prune_stale_disposables"](self.config, now=now)
+
+        self.assertEqual(deleted, [])
+        remove.assert_not_called()
+        self.assertEqual(wmruntime.read_disposable_activity(first.backend), now)
+        self.assertEqual(wmruntime.read_disposable_activity(second.backend), now)
+
+    def test_explicit_delete_on_stale_disposable_succeeds_without_double_delete(self):
+        profile = self.add_disposable()
+        wmruntime.record_disposable_activity(profile.backend, 100.0)
+        with patch("os.getuid", return_value=1000), \
+                patch("wmruntime.systemd_status", return_value=("inactive", "dead", None)), \
+                patch("wmruntime.delete_disposable_state") as remove, \
+                patch.object(sys, "argv", ["wmctl", "--config", str(self.config), "delete", profile.name]), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.cli["main"](), 0)
+        remove.assert_called_once_with(profile.backend)
+        self.assertIn(f"{profile.name} and its Android data deleted.", out.getvalue())
+        self.assertFalse(wmruntime.disposable_idle_path(profile.backend).exists())
+
 
 class RootTests(unittest.TestCase):
     activity = "io.github.huskydg.magisk/com.topjohnwu.magisk.ui.MainActivity"
@@ -375,40 +456,42 @@ class StatusTests(unittest.TestCase):
 
     def test_status_reports_live_state_and_survives_unavailable_android(self):
         cli = runpy.run_path(str(ROOT / "wmctl"))
-        for state in ("live", "unavailable", "stopped"):
-            for as_json in (False, True):
-                with self.subTest(state=state, json=as_json), \
-                        patch.object(sys, "argv", ["wmctl", "status", "agent-1"] +
-                                     (["--json"] if as_json else [])), \
-                        patch("os.getuid", return_value=1000), \
-                        patch("wmruntime.systemd_status", return_value=(
-                            "inactive" if state == "stopped" else "active", "running", "")), \
-                        patch("wmruntime.display_size", return_value=(480, 1048)), \
-                        patch("wmworkarea.height", return_value=1048), \
-                        patch("wmandroid.display_state", return_value=(1048, 480, 90),
-                              side_effect=RuntimeError("booting") if state == "unavailable" else None) as display, \
-                        patch("wmandroid.media_volume", return_value=(33, 5, 15),
-                              side_effect=subprocess.TimeoutExpired("query", 6)
-                              if state == "unavailable" else None) as volume, \
-                        patch("wmandroid.media_muted", return_value=True,
-                              side_effect=RuntimeError("booting") if state == "unavailable" else None), \
-                        redirect_stdout(io.StringIO()) as output:
-                    self.assertEqual(cli["main"](), 0)
-                    if as_json:
-                        row, = json.loads(output.getvalue())
-                        self.assertEqual(row["display_source"],
-                                         {"live": "android", "unavailable": "runtime",
-                                          "stopped": "configured"}[state])
-                        self.assertEqual(row["orientation"], "landscape" if state == "live" else "portrait")
-                        self.assertEqual(row["rotation"], 90 if state == "live" else None)
-                        self.assertEqual(row["volume_percent"], 33 if state == "live" else None)
-                        self.assertEqual(row["muted"], True if state == "live" else None)
-                    else:
-                        self.assertIn("1048x480 landscape\tmedia 33% (muted)" if state == "live"
-                                      else "media unavailable", output.getvalue())
-                    if state == "stopped":
-                        display.assert_not_called()
-                        volume.assert_not_called()
+        with TemporaryDirectory() as temporary, \
+                patch.dict(os.environ, {"XDG_STATE_HOME": temporary}):
+            for state in ("live", "unavailable", "stopped"):
+                for as_json in (False, True):
+                    with self.subTest(state=state, json=as_json), \
+                            patch.object(sys, "argv", ["wmctl", "status", "agent-1"] +
+                                         (["--json"] if as_json else [])), \
+                            patch("os.getuid", return_value=1000), \
+                            patch("wmruntime.systemd_status", return_value=(
+                                "inactive" if state == "stopped" else "active", "running", "")), \
+                            patch("wmruntime.display_size", return_value=(480, 1048)), \
+                            patch("wmworkarea.height", return_value=1048), \
+                            patch("wmandroid.display_state", return_value=(1048, 480, 90),
+                                  side_effect=RuntimeError("booting") if state == "unavailable" else None) as display, \
+                            patch("wmandroid.media_volume", return_value=(33, 5, 15),
+                                  side_effect=subprocess.TimeoutExpired("query", 6)
+                                  if state == "unavailable" else None) as volume, \
+                            patch("wmandroid.media_muted", return_value=True,
+                                  side_effect=RuntimeError("booting") if state == "unavailable" else None), \
+                            redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(cli["main"](), 0)
+                        if as_json:
+                            row, = json.loads(output.getvalue())
+                            self.assertEqual(row["display_source"],
+                                             {"live": "android", "unavailable": "runtime",
+                                              "stopped": "configured"}[state])
+                            self.assertEqual(row["orientation"], "landscape" if state == "live" else "portrait")
+                            self.assertEqual(row["rotation"], 90 if state == "live" else None)
+                            self.assertEqual(row["volume_percent"], 33 if state == "live" else None)
+                            self.assertEqual(row["muted"], True if state == "live" else None)
+                        else:
+                            self.assertIn("1048x480 landscape\tmedia 33% (muted)" if state == "live"
+                                          else "media unavailable", output.getvalue())
+                        if state == "stopped":
+                            display.assert_not_called()
+                            volume.assert_not_called()
 
 
 class AudioTests(unittest.TestCase):
@@ -776,6 +859,65 @@ class McpTests(unittest.TestCase):
         self.assertIn(("delete", "--testing-only", "--", "agy-renamed"), calls)
         self.assertIn(("delete", "--testing-only", "--", "agy-claimed"), calls)
         self.assertIn(("delete", "--testing-only", "--", "agy-unclaimed"), calls)
+
+    def test_mcp_request_auto_deletes_idle_disposable_after_two_hours(self):
+        import anyio
+
+        config = self.root / "mcp-idle.toml"
+        config.write_text("""\
+[images]
+directory = "/var/lib/waydroid/images"
+
+[network]
+subnet = "192.168.233.0/24"
+
+[profiles.agy-stale]
+instance = "wdcafe"
+address = "192.168.233.8/24"
+width = 640
+height = 360
+headless = true
+imported_stock = false
+testing = true
+disposable = true
+
+[profiles.agy-keep]
+instance = "wma"
+address = "192.168.233.11/24"
+width = 640
+height = 360
+headless = true
+imported_stock = false
+testing = true
+""")
+        state_home = self.root / "state"
+        fake_data = self.root / "disposable-data" / "wdcafe"
+        fake_data.mkdir(parents=True)
+        wrapper = self.root / "wmctl-wrapper"
+        wrapper.write_text(f"""#!{sys.executable}
+import shutil, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, {str(ROOT)!r})
+import wmlease, wmruntime, runpy
+with patch("wmlease.lock_path", side_effect=lambda name: Path({str(self.root)!r}) / f"{{name}}.lock"), \\
+     patch("wmruntime.systemd_status", return_value=("inactive", "dead", None)), \\
+     patch("wmruntime.delete_disposable_state", side_effect=lambda inst: shutil.rmtree(Path({str(fake_data.parent)!r}) / inst.name, ignore_errors=True)):
+    raise SystemExit(runpy.run_path({str(ROOT / 'wmctl')!r})["main"]())
+""")
+        wrapper.chmod(0o755)
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(state_home)}):
+            wmruntime.record_disposable_activity(
+                wmruntime.Instance("wdcafe", os.getuid(), disposable=True),
+                time.time() - wmruntime.DISPOSABLE_IDLE_SECONDS - 10,
+            )
+            server = self.wm_mcp.server_for(config, None, "agy")
+            with patch.object(self.wm_mcp, "WMCTL", wrapper):
+                response = anyio.run(server.call_tool, "waydroid_profiles", {})
+        returned = [row["profile"] for row in response.structured_content["profiles"]]
+        self.assertEqual(returned, ["agy-keep"])
+        self.assertFalse(fake_data.exists())
+        self.assertNotIn("agy-stale", tomllib.loads(config.read_text())["profiles"])
 
 
 class AdbKeyTests(unittest.TestCase):

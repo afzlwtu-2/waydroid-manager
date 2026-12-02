@@ -73,7 +73,7 @@ tablet   active (running)   192.168.233.11:5555   1280x800 landscape   media 0% 
 | 🔌 | **Zero-prompt ADB** | Your host ADB key is trusted at boot. Every profile has a stable `IP:5555` target and its own private ADB server. |
 | 🎮 | **GPU acceleration** | Passes the host render node through and selects the matching Vulkan driver, with an Intel launcher workaround. |
 | 🔊 | **Audio control** | Read or set each profile's Android media volume, or start muted. |
-| ♻️ | **Disposable profiles** | Throwaway Android instances for one task. `wmctl delete` removes all their data. |
+| ♻️ | **Disposable profiles** | Throwaway Android instances for one task. `wmctl delete` removes all their data, and idle ones are auto-deleted after 2 hours stopped. |
 | 📦 | **Import your existing Waydroid** | Clone the stock Waydroid data into a managed profile with reflinks, keeping the original for rollback. |
 | 🛡️ | **Leaves your personal Waydroid alone** | The stock session, its data and images aren't touched. Shared images are mounted read-only. |
 | 🤖 | **MCP server for AI agents** | Claude, Codex and other MCP clients can claim, boot, screenshot, shell into and install APKs on up to five profiles in parallel. |

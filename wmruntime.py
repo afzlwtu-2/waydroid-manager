@@ -34,6 +34,7 @@ DEPENDENCIES = ("systemd-run", "systemctl", "lxc-start", "lxc-stop", "lxc-attach
 BINDER_DEVICES = ("binder", "hwbinder", "vndbinder")
 BOOT_TIMEOUT = 130
 START_TIMEOUT = 255
+DISPOSABLE_IDLE_SECONDS = 2 * 60 * 60
 DISPOSABLE_INSTANCE = re.compile(r"wd[0-9a-f]{4}")
 INSTANCE_NAME = re.compile(r"[a-z][a-z0-9]{0,5}")
 HELPER = Path(__file__).resolve().with_name("wmctl-helper")
@@ -555,9 +556,65 @@ def adb_public_key(path):
     raise ValueError(f"{path} is not an ADB public key")
 
 
+def state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+    return Path(base) / "waydroid-manager"
+
+
 def adb_key_dir():
-    data_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return data_home / "waydroid-manager" / "adb"
+    return state_dir() / "adb"
+
+
+def disposable_idle_path(instance):
+    return state_dir() / "disposable-idle" / instance.name
+
+
+def read_disposable_activity(instance):
+    try:
+        return float(disposable_idle_path(instance).read_text().strip())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def _write_timestamp_file(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", prefix=f".{path.name}-",
+                                     dir=path.parent, delete=False, encoding="utf-8") as handle:
+        draft = Path(handle.name)
+        try:
+            handle.write(f"{float(value):.6f}\n")
+            handle.flush()
+            os.replace(draft, path)
+        finally:
+            draft.unlink(missing_ok=True)
+
+
+def record_disposable_activity(instance, timestamp=None):
+    if not instance.disposable:
+        return
+    path = disposable_idle_path(instance)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _write_timestamp_file(path, time.time() if timestamp is None else timestamp)
+
+
+def clear_disposable_activity(instance):
+    disposable_idle_path(instance).unlink(missing_ok=True)
+
+
+def touch_disposable_idle_on_cleanup(instance):
+    try:
+        account = pwd.getpwuid(instance.uid)
+        path = Path(account.pw_dir) / ".local/state/waydroid-manager/disposable-idle" / instance.name
+        if not path.is_file():
+            return
+        os.setegid(account.pw_gid)
+        os.seteuid(instance.uid)
+        try:
+            _write_timestamp_file(path, time.time())
+        finally:
+            os.seteuid(0)
+            os.setegid(0)
+    except OSError:
+        pass
 
 
 def default_adb_key(instance, *, required=True):
@@ -1081,6 +1138,8 @@ def main():
             leave_network(instance, Network(IPv4Network(subnet), instance.uid))
         else:
             cleanup_network(instance)
+        if DISPOSABLE_INSTANCE.fullmatch(name):
+            touch_disposable_idle_on_cleanup(instance)
     elif action == "delete-disposable" and not args:
         remove_disposable_state(Instance(name, int(uid), disposable=True))
     elif action == "import-stock":

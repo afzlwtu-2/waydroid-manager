@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import wmandroid
 import wmlease
@@ -249,6 +250,8 @@ def new_profile(config, args, import_stock=False):
                 runtime.import_stock(profile.backend, images)
             os.replace(draft, config)
             os.fsync(guard)
+            if profile.disposable:
+                runtime.record_disposable_activity(profile.backend)
             return profile
 
 
@@ -292,22 +295,41 @@ def rename_profile(config, old, new, testing_only):
                 os.close(lease)
 
 
-def delete_profile(config, name, testing_only, force=False):
+def _delete_profile(config, name, testing_only, force=False, stale_before=None):
     with locked_config(config) as (config, guard):
         _, profiles = load_profiles(config)
         if name not in profiles:
+            if stale_before is not None:
+                return False
             raise ValueError(f"unknown profile {name!r}")
         profile = profiles[name]
-        if testing_only:
+        if stale_before is not None:
+            if not profile.disposable:
+                return False
+        elif testing_only:
             if force or not profile.disposable or not profile.testing:
                 raise ValueError(f"{name}: only disposable profiles can be deleted from this client")
         elif not profile.disposable and not force:
             raise ValueError(f"{name}: only disposable profiles can be deleted without -f/--force")
         lease = wmlease.reserve(profile.instance, "delete")
         if lease is None:
+            if stale_before is not None:
+                return False
             raise ValueError(f"{name} is reserved; release it before deleting")
         try:
-            with wmlease.lifecycle_lock(profile.instance):
+            try:
+                lifecycle = wmlease.lifecycle_lock(profile.instance)
+                lifecycle.__enter__()
+            except ValueError:
+                if stale_before is not None:
+                    return False
+                raise
+            try:
+                if stale_before is not None:
+                    active, _, _ = runtime.systemd_status(profile.backend)
+                    last_active = runtime.read_disposable_activity(profile.backend)
+                    if active != "inactive" or last_active is None or last_active > stale_before:
+                        return False
                 text = config.read_text()
                 expected = tomllib.loads(text)
                 del expected["profiles"][name]
@@ -334,8 +356,58 @@ def delete_profile(config, name, testing_only, force=False):
                     os.replace(draft, config)
                     os.fsync(guard)
                 runtime.delete_adb_keys(profile.backend)
+                runtime.clear_disposable_activity(profile.backend)
+                return True
+            finally:
+                lifecycle.__exit__(None, None, None)
         finally:
             os.close(lease)
+
+
+def delete_profile(config, name, testing_only, force=False):
+    _delete_profile(config, name, testing_only, force=force)
+
+
+def prune_stale_disposables(config, skip=None, now=None):
+    if not config.is_file():
+        return []
+    _, profiles = load_profiles(config)
+    disposables = [profile for profile in profiles.values()
+                   if profile.disposable and profile.name != skip]
+    if not disposables:
+        return []
+    current_time = time.time() if now is None else now
+    stale_before = current_time - runtime.DISPOSABLE_IDLE_SECONDS
+    deleted = []
+    for profile in disposables:
+        backend = profile.backend
+        if (backend.runtime.exists()
+                or wmlease.owner(profile.instance) is not None
+                or wmlease.owner(f"{profile.instance}.lifecycle") is not None):
+            runtime.record_disposable_activity(backend, current_time)
+            continue
+        last_active = runtime.read_disposable_activity(backend)
+        if last_active is None:
+            runtime.record_disposable_activity(backend, current_time)
+            continue
+        if last_active > stale_before:
+            continue
+        active, _, _ = runtime.systemd_status(backend)
+        if active != "inactive":
+            runtime.record_disposable_activity(backend, current_time)
+            continue
+        try:
+            removed = _delete_profile(config, profile.name, False, stale_before=stale_before)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"wmctl: could not auto-delete idle disposable {profile.name}: {error}",
+                  file=sys.stderr)
+        else:
+            if removed:
+                disable_autostart(profile.name, False)
+                deleted.append(profile.name)
+                print(f"Deleted idle disposable profile {profile.name} (not running for >= 2 hours).",
+                      file=sys.stderr)
+    return deleted
 
 
 @contextmanager
@@ -585,6 +657,9 @@ def start_profile(args, images, profile):
                       args.percent)
     except subprocess.SubprocessError as error:
         raise RuntimeError(f"{profile.name} failed to start. Run wmctl logs {profile.name}") from error
+    finally:
+        if profile.disposable:
+            runtime.record_disposable_activity(backend)
     print(f"{profile.name} is ready at {profile.adb_target} ({width}x{height})")
 
 
@@ -690,6 +765,10 @@ def main():
     try:
         if os.getuid() != 0:
             seed_config(args.config)
+            prune_stale_disposables(
+                args.config,
+                skip=args.profile if args.command == "delete" else None,
+            )
         if args.command == "ui":
             if os.getuid() == 0:
                 raise ValueError("run wmctl as your desktop user")
@@ -730,6 +809,8 @@ def main():
             with locked_lifecycle(args.config, args.profile) as (images, profile):
                 if args.command == "stop":
                     runtime.stop(profile.backend)
+                    if profile.disposable:
+                        runtime.record_disposable_activity(profile.backend)
                 else:
                     start_profile(args, images, profile)
             return 0
