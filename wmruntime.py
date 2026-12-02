@@ -380,9 +380,13 @@ def delete_disposable_state(instance):
     privileged("delete-disposable", instance.name, timeout=120)
 
 
-def remove_disposable_state(instance):
-    if not instance.disposable or not DISPOSABLE_INSTANCE.fullmatch(instance.name):
-        raise ValueError("only disposable instance data can be deleted")
+def delete_instance_state(instance):
+    if instance.disposable or not INSTANCE_NAME.fullmatch(instance.name):
+        raise ValueError("invalid persistent instance")
+    privileged("delete-instance", instance.name, timeout=120)
+
+
+def _remove_state_dir(instance):
     active, _, _ = systemd_status(instance)
     if (active != "inactive" or instance.runtime.exists()
             or (Path("/sys/class/net") / instance.bridge).exists()):
@@ -401,6 +405,18 @@ def remove_disposable_state(instance):
         if mount == state or state in mount.parents:
             raise ValueError(f"refusing to delete mounted instance data: {mount}")
     shutil.rmtree(state)
+
+
+def remove_disposable_state(instance):
+    if not instance.disposable or not DISPOSABLE_INSTANCE.fullmatch(instance.name):
+        raise ValueError("only disposable instance data can be deleted")
+    _remove_state_dir(instance)
+
+
+def remove_instance_state(instance):
+    if instance.disposable or not INSTANCE_NAME.fullmatch(instance.name):
+        raise ValueError("invalid persistent instance")
+    _remove_state_dir(instance)
 
 
 def install_system_agent_guard():
@@ -539,6 +555,11 @@ def adb_public_key(path):
     raise ValueError(f"{path} is not an ADB public key")
 
 
+def adb_key_dir():
+    data_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return data_home / "waydroid-manager" / "adb"
+
+
 def default_adb_key(instance, *, required=True):
     conventional = Path.home() / ".android/adbkey.pub"
     if conventional.is_file() and conventional.with_suffix("").is_file():
@@ -547,8 +568,7 @@ def default_adb_key(instance, *, required=True):
         if not required:
             return None
         raise ValueError("install adb or configure adb_public_key before starting headless")
-    data_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    directory = data_home / "waydroid-manager" / "adb"
+    directory = adb_key_dir()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     private_key = directory / instance.name
     public_key = private_key.with_suffix(".pub")
@@ -565,6 +585,19 @@ def default_adb_key(instance, *, required=True):
     keys = os.environ.get("ADB_VENDOR_KEYS")
     os.environ["ADB_VENDOR_KEYS"] = f"{keys}:{private_key}" if keys else str(private_key)
     return public_key
+
+
+def delete_adb_keys(instance):
+    directory = adb_key_dir()
+    if not directory.is_dir():
+        return
+    guard = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        for path in (directory / instance.name, directory / f"{instance.name}.pub"):
+            path.unlink(missing_ok=True)
+    finally:
+        os.close(guard)
 
 
 headless_key = default_adb_key
@@ -903,6 +936,8 @@ def helper_main(argv):
         os.execvp(command[0], command)
     elif operation == "delete-disposable" and len(args) == 1:
         remove_disposable_state(Instance(instance.name, uid, disposable=True))
+    elif operation == "delete-instance" and len(args) == 1:
+        remove_instance_state(instance)
     elif operation == "import-stock" and len(args) == 2:
         require_images(Path(args[1]))
         copy_stock(instance, Path(args[1]))

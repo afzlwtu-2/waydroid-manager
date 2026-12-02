@@ -254,6 +254,64 @@ class DisposableTests(unittest.TestCase):
                 self.cli["delete_profile"](self.config, profile.name, testing_only=True)
         self.assertEqual(self.config.read_text(), before)
 
+    def test_force_delete_removes_persistent_profile_data_ip_and_adb_keys_for_new_disposable(self):
+        result = run(ROOT / "wmctl", "--config", self.config, "add", "legacy-box")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, profiles = self.cli["load_profiles"](self.config)
+        persistent = profiles["legacy-box"]
+        freed_address = str(persistent.address)
+        self.assertFalse(persistent.disposable)
+        self.assertEqual(persistent.backend.state.parent.name, str(os.getuid()))
+
+        state_home = self.root / "state"
+        adb_dir = state_home / "waydroid-manager" / "adb"
+        adb_dir.mkdir(parents=True)
+        for name in (persistent.instance, "wma"):
+            (adb_dir / name).write_text("private")
+            (adb_dir / f"{name}.pub").write_text("public")
+        xdg_config = self.root / "xdg-config"
+        wants = xdg_config / "systemd" / "user" / "default.target.wants"
+        wants.mkdir(parents=True)
+        autostart = wants / "wmctl@legacy-box.service"
+        autostart.symlink_to("../wmctl@.service")
+
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(state_home),
+                                     "XDG_CONFIG_HOME": str(xdg_config)}), \
+                patch("os.getuid", return_value=1000), \
+                patch.object(sys, "argv", ["wmctl", "--config", str(self.config), "delete", "-f", "legacy-box"]), \
+                patch("wmruntime.delete_instance_state") as remove, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(self.cli["main"](), 0)
+
+        remove.assert_called_once_with(persistent.backend)
+        self.assertFalse((adb_dir / persistent.instance).exists())
+        self.assertFalse((adb_dir / f"{persistent.instance}.pub").exists())
+        self.assertTrue((adb_dir / "wma").exists())
+        self.assertFalse(autostart.exists())
+        _, after = self.cli["load_profiles"](self.config)
+        self.assertNotIn("legacy-box", after)
+
+        replacement = self.add_disposable()
+        self.assertEqual(str(replacement.address), freed_address)
+
+    def test_force_delete_rejects_testing_only_active_leases_and_active_runtimes(self):
+        _, profiles = self.cli["load_profiles"](self.config)
+        persistent = profiles["agent-1"]
+        before = self.config.read_text()
+        with patch("wmruntime.delete_instance_state") as remove:
+            with self.assertRaisesRegex(ValueError, "only disposable"):
+                self.cli["delete_profile"](self.config, persistent.name, testing_only=True, force=True)
+            reservation = wmlease.reserve(persistent.instance, "other-agent")
+            self.addCleanup(os.close, reservation)
+            with self.assertRaisesRegex(ValueError, "is reserved"):
+                self.cli["delete_profile"](self.config, persistent.name, testing_only=False, force=True)
+            remove.assert_not_called()
+        with patch("wmruntime.delete_instance_state", side_effect=wmruntime.remove_instance_state), \
+                patch("wmruntime.systemd_status", return_value=("active", "running", persistent.adb_target)):
+            with self.assertRaisesRegex(ValueError, "active runtime"):
+                self.cli["delete_profile"](self.config, "rok", testing_only=False, force=True)
+        self.assertEqual(self.config.read_text(), before)
+
 
 class RootTests(unittest.TestCase):
     activity = "io.github.huskydg.magisk/com.topjohnwu.magisk.ui.MainActivity"
@@ -903,6 +961,36 @@ class HelperTests(unittest.TestCase):
                 self.assertEqual(next(wmruntime.escalation_modes())[0], ["/usr/bin/sudo", "--"])
         with patch("shutil.which", return_value=None):
             self.assertIsNone(next(wmruntime.escalation_modes(), None))
+
+    def test_helper_delete_instance_removes_persistent_state_and_rejects_unsafe_targets(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            state = root / "wma"
+            (state / "data").mkdir(parents=True)
+            (state / "data" / "app.bin").write_text("payload")
+            runtime_dir = root / "run-wma"
+            bridge_dir = root / "no-bridge"
+            with patch("os.geteuid", return_value=0), \
+                    patch.dict(os.environ, {"SUDO_UID": str(os.getuid())}, clear=True), \
+                    patch("wmruntime.systemd_status", return_value=("inactive", "dead", None)), \
+                    patch.object(wmruntime.Instance, "state", new_callable=PropertyMock, return_value=state), \
+                    patch.object(wmruntime.Instance, "runtime", new_callable=PropertyMock, return_value=runtime_dir), \
+                    patch.object(wmruntime.Instance, "bridge", new_callable=PropertyMock, return_value=str(bridge_dir)):
+                self.assertEqual(wmruntime.helper_main(["delete-instance", "wma"]), 0)
+                self.assertFalse(state.exists())
+
+                target = root / "real"
+                target.mkdir()
+                link = root / "link"
+                link.symlink_to(target)
+                with patch.object(wmruntime.Instance, "state", new_callable=PropertyMock, return_value=link), \
+                        self.assertRaisesRegex(ValueError, "redirected path"):
+                    wmruntime.helper_main(["delete-instance", "wma"])
+
+                with self.assertRaisesRegex(ValueError, "valid instance name"):
+                    wmruntime.helper_main(["delete-instance", "disposable"])
+                with self.assertRaisesRegex(ValueError, "invalid persistent instance"):
+                    wmruntime.remove_instance_state(wmruntime.Instance("wd1234", os.getuid(), disposable=True))
 
 
 class DashboardTests(unittest.TestCase):

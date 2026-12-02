@@ -292,14 +292,17 @@ def rename_profile(config, old, new, testing_only):
                 os.close(lease)
 
 
-def delete_profile(config, name, testing_only):
+def delete_profile(config, name, testing_only, force=False):
     with locked_config(config) as (config, guard):
         _, profiles = load_profiles(config)
         if name not in profiles:
             raise ValueError(f"unknown profile {name!r}")
         profile = profiles[name]
-        if not profile.disposable or (testing_only and not profile.testing):
-            raise ValueError(f"{name}: only disposable profiles can be deleted from this client")
+        if testing_only:
+            if force or not profile.disposable or not profile.testing:
+                raise ValueError(f"{name}: only disposable profiles can be deleted from this client")
+        elif not profile.disposable and not force:
+            raise ValueError(f"{name}: only disposable profiles can be deleted without -f/--force")
         lease = wmlease.reserve(profile.instance, "delete")
         if lease is None:
             raise ValueError(f"{name} is reserved; release it before deleting")
@@ -324,9 +327,13 @@ def delete_profile(config, name, testing_only):
                 if tomllib.loads(updated) != expected:
                     raise ValueError(f"delete requires a separate [profiles.{name}] TOML table")
                 with staged_config(config, updated) as draft:
-                    runtime.delete_disposable_state(profile.backend)
+                    if profile.disposable:
+                        runtime.delete_disposable_state(profile.backend)
+                    else:
+                        runtime.delete_instance_state(profile.backend)
                     os.replace(draft, config)
                     os.fsync(guard)
+                runtime.delete_adb_keys(profile.backend)
         finally:
             os.close(lease)
 
@@ -636,8 +643,10 @@ def main():
     rename.add_argument("profile")
     rename.add_argument("new_name")
     rename.add_argument("--testing-only", action="store_true", help=argparse.SUPPRESS)
-    delete = commands.add_parser("delete", help="delete a stopped, unreserved disposable profile and its data")
+    delete = commands.add_parser("delete", help="delete a stopped, unreserved profile and its data")
     delete.add_argument("profile")
+    delete.add_argument("-f", "--force", action="store_true",
+                        help="also delete a non-disposable profile and all of its data")
     delete.add_argument("--testing-only", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("attach", help="show the native window or open a headless viewer").add_argument("profile")
     volume = commands.add_parser("volume", help="read or set a running profile's Android media volume")
@@ -711,7 +720,7 @@ def main():
         if args.command == "delete":
             if os.getuid() == 0:
                 raise ValueError("run wmctl as your desktop user")
-            delete_profile(args.config, args.profile, args.testing_only)
+            delete_profile(args.config, args.profile, args.testing_only, force=args.force)
             disable_autostart(args.profile, False)
             print(f"{args.profile} and its Android data deleted.")
             return 0

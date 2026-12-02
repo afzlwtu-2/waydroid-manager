@@ -234,6 +234,7 @@ wmctl add scratch --disposable                         # a throwaway profile
 wmctl start work
 wmctl rename bot farm-bot                              # keep data, IP and instance ID
 wmctl delete scratch                                   # disposable profiles only
+wmctl delete -f farm-bot                               # force-delete a non-disposable profile and its data
 ```
 
 ### Command reference
@@ -252,7 +253,7 @@ wmctl delete scratch                                   # disposable profiles onl
 | `wmctl add\|create PROFILE` | Register a profile (`--testing`, `--disposable`, `--address`, `--adb-public-key`) |
 | `wmctl import-stock PROFILE` | Clone your stopped stock Waydroid data into a managed profile |
 | `wmctl rename OLD NEW` | Rename and keep data, IP and instance ID |
-| `wmctl delete PROFILE` | Delete a stopped disposable profile and its data |
+| `wmctl delete [-f] PROFILE` | Delete a stopped disposable profile and its data (`-f` also deletes non-disposable profiles) |
 | `wmctl volume PROFILE [PERCENT\|--mute]` | Read or set Android media volume |
 | `wmctl adb\|shell PROFILE ...` | ADB or Android shell against a profile |
 | `wmctl mcp --testing AGENT\|--profile PROFILE` | Serve MCP tools over stdio |
