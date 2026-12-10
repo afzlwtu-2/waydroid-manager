@@ -4,7 +4,7 @@ For agent-run maintenance, use headless Waydroid startup, including any
 required ROK restart. Open or attach a desktop window only on explicit
 request. Native windows disrupt the user's tiled COSMIC workspaces.
 
-2026-12-10T06:05Z (claude, from the rok session). **VANILLA by default.** Profiles
+2026-12-10T06:01Z (claude, from the rok session). **VANILLA by default.** Profiles
 carry `gapps` (missing = true, so `rok` and older entries keep GAPPS); `wmctl add`
 and the MCP add tool write `gapps = false` unless `--gapps` / `gapps=true`, and
 such profiles boot `images.vanilla_directory`. Without VANILLA images they boot
