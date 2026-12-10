@@ -248,7 +248,7 @@ def systemd_command(args):
 
 
 def start(instance, images, address, width, height, display, adb_key, magisk, imported_stock,
-          media_percent=None):
+          media_percent=None, play_services=True):
     active, _, _ = systemd_status(instance)
     if active != "inactive":
         raise RuntimeError(f"{instance.name} is {active}; stop it before starting again")
@@ -262,6 +262,7 @@ def start(instance, images, address, width, height, display, adb_key, magisk, im
         "adb_vendor_keys": os.environ.get("ADB_VENDOR_KEYS", ""),
         "magisk": bool(magisk), "compositor": str(Path(compositor).resolve()) if compositor else "",
         "imported_stock": imported_stock, "media_percent": media_percent,
+        "play_services": play_services,
     }
     privileged("start", instance.name, json.dumps(request), timeout=START_TIMEOUT)
 
@@ -296,6 +297,7 @@ def launch(uid, request):
         MAGISK_INIT if r["magisk"] else "", r["compositor"],
         "yes" if r["imported_stock"] else "no",
         "" if r["media_percent"] is None else str(r["media_percent"]),
+        "gms" if r["play_services"] else "no-gms",
         *(('disposable',) if instance.disposable else ()),
         timeout=START_TIMEOUT)
 
@@ -326,13 +328,13 @@ def require_executable(value):
 def validate_start_request(uid, request):
     expected = {"instance", "disposable", "images", "address", "width", "height", "display", "adb_key",
                 "adb_binary", "adb_vendor_keys", "magisk", "compositor", "imported_stock",
-                "media_percent"}
+                "media_percent", "play_services"}
     if not isinstance(request, dict) or set(request) != expected:
         raise ValueError("malformed start request")
     r = dict(request)
     if not isinstance(r["instance"], str) or not INSTANCE_NAME.fullmatch(r["instance"]):
         raise ValueError("invalid instance name")
-    for key in ("disposable", "magisk", "imported_stock"):
+    for key in ("disposable", "magisk", "imported_stock", "play_services"):
         if type(r[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
     if r["disposable"] and (not DISPOSABLE_INSTANCE.fullmatch(r["instance"]) or r["imported_stock"]):
@@ -1034,7 +1036,7 @@ def wait_for_boot(instance, children, address, width, height):
 
 
 def serve(instance, images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys,
-          magisk, compositor, imported_stock, media_percent):
+          magisk, compositor, imported_stock, media_percent, play_services=True):
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     children = []
@@ -1062,7 +1064,10 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
         children.append(lxc)
         wait_for_boot(instance, children, address, width, height)
         android = partial(guest, instance)
+        wmandroid.set_google_services(android, play_services)
         wmandroid.disable_play_protect(android)
+        if not imported_stock:
+            wmandroid.disable_heads_up(android)
         if media_percent is not None:
             wmandroid.media_volume(android, media_percent)
         wmandroid.disable_keyboards(android)
@@ -1147,7 +1152,9 @@ def main():
         copy_stock(instance, Path(images))
     elif action == "serve" and os.environ.get("RUNTIME_DIRECTORY") == str(instance.runtime):
         (images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys,
-         magisk, compositor, imported_stock, media_percent, *mode) = args
+         magisk, compositor, imported_stock, media_percent, services, *mode) = args
+        if services not in ("gms", "no-gms"):
+            raise ValueError("invalid Google services mode")
         if mode:
             if mode != ["disposable"] or not DISPOSABLE_INSTANCE.fullmatch(name) or imported_stock == "yes":
                 raise ValueError("invalid disposable service invocation")
@@ -1155,7 +1162,7 @@ def main():
         serve(instance, Path(images), IPv4Interface(address), int(width), int(height),
               Path(display) if display else None, Path(adb_key) if adb_key else None, adb_binary,
               adb_vendor_keys, Path(magisk) if magisk else None, compositor, imported_stock == "yes",
-              int(media_percent) if media_percent else None)
+              int(media_percent) if media_percent else None, services == "gms")
     else:
         raise ValueError("unexpected Waydroid Manager service invocation")
 

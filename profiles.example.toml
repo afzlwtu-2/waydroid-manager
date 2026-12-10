@@ -2,9 +2,14 @@
 # Each profile needs a unique `instance` ID (1-6 lowercase letters/digits, starting
 # with a letter) and a unique guest address on the shared subnet (.4 to .254).
 
-# Read-only Android images created by `sudo waydroid init`.
+# Read-only Android images. `directory` holds the GAPPS system.img and vendor.img
+# (for example from `sudo waydroid init -s GAPPS`); profiles with `gapps = true`
+# boot them. `vanilla_directory` holds a VANILLA system.img (no Google apps) and a
+# vendor.img; new profiles get `gapps = false` and boot these. Without VANILLA
+# images such a profile boots GAPPS with Google Play services disabled.
 [images]
 directory = "/var/lib/waydroid/images"
+vanilla_directory = "/var/lib/waydroid/images-vanilla"
 
 # Private /24 shared by every managed profile. wmctl creates the bridge, DHCP and NAT.
 [network]

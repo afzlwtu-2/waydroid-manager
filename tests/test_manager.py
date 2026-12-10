@@ -213,6 +213,29 @@ class DisposableTests(unittest.TestCase):
         _, profiles = self.cli["load_profiles"](self.config)
         return profiles["agent-task"]
 
+    def test_new_profiles_boot_vanilla_unless_gapps_is_requested(self):
+        profile = self.add_disposable()
+        self.assertFalse(profile.gapps)
+        result = run(ROOT / "wmctl", "--config", self.config, "add", "agent-gapps", "--disposable", "--gapps")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        images, profiles = self.cli["load_profiles"](self.config)
+        self.assertTrue(profiles["agent-gapps"].gapps)
+        # Entries without the key (the imported rok profile) keep GAPPS.
+        self.assertTrue(all(p.gapps for name, p in profiles.items() if name not in ("agent-task",)))
+
+        vanilla = self.root / "vanilla"
+        boot = self.cli["boot_images"]
+        with redirect_stderr(io.StringIO()) as notice:
+            self.assertEqual(boot(self.config, images, profile), images)
+        self.assertIn("booting GAPPS with Google services disabled", notice.getvalue())
+        self.config.write_text(self.config.read_text().replace(
+            "[images]\n", f'[images]\nvanilla_directory = "{vanilla}"\n', 1))
+        vanilla.mkdir()
+        for name in wmruntime.IMAGE_FILES:
+            (vanilla / name).write_text("")
+        self.assertEqual(boot(self.config, images, profile), vanilla)
+        self.assertEqual(boot(self.config, images, profiles["agent-gapps"]), images)
+
     def test_delete_drops_only_the_disposable_table_and_passes_its_isolated_state(self):
         profile = self.add_disposable()
         self.assertTrue(profile.disposable)
@@ -429,6 +452,38 @@ class PlayProtectTests(unittest.TestCase):
         with patch("wmandroid.time.monotonic", side_effect=(0, 13)):
             with self.assertRaisesRegex(RuntimeError, "did not disable app verification"):
                 wmandroid.disable_play_protect(guest)
+
+
+class GoogleServicesTests(unittest.TestCase):
+    def guest(self, disabled):
+        installed = "package:com.google.android.gms\npackage:com.android.vending\npackage:org.lineageos.x"
+
+        def call(*args):
+            if args[:3] == ("pm", "list", "packages"):
+                return "\n".join(f"package:{p}" for p in disabled) if args[3:] == ("-d",) else installed
+            if args[:2] == ("pm", "disable-user"):
+                disabled.add(args[-1])
+            if args[:2] == ("pm", "enable"):
+                disabled.discard(args[-1])
+            return ""
+        return Mock(side_effect=call)
+
+    def test_disables_and_reenables_only_installed_google_packages(self):
+        disabled = set()
+        guest = self.guest(disabled)
+        self.assertEqual(wmandroid.set_google_services(guest, False), ["com.google.android.gms", "com.android.vending"])
+        self.assertEqual(disabled, {"com.google.android.gms", "com.android.vending"})
+        wmandroid.set_google_services(guest, True)
+        self.assertEqual(disabled, set())
+
+    def test_vanilla_image_has_nothing_to_disable(self):
+        guest = Mock(return_value="package:org.lineageos.x")
+        self.assertEqual(wmandroid.set_google_services(guest, False), [])
+
+    def test_rejects_a_package_that_stayed_enabled(self):
+        guest = Mock(side_effect=lambda *args: "" if args[3:] == ("-d",) else "package:com.google.android.gms")
+        with self.assertRaisesRegex(RuntimeError, "did not disable Google services"):
+            wmandroid.set_google_services(guest, False)
 
 
 class StatusTests(unittest.TestCase):
@@ -1042,7 +1097,8 @@ class HelperTests(unittest.TestCase):
         base = {"instance": "wma", "disposable": False, "images": "/var/lib/waydroid/images",
                 "address": "192.168.233.11/24", "width": 480, "height": 800, "display": "",
                 "adb_key": "", "adb_binary": "", "adb_vendor_keys": "", "magisk": True,
-                "compositor": "/usr/bin/true", "imported_stock": False, "media_percent": None}
+                "compositor": "/usr/bin/true", "imported_stock": False, "media_percent": None,
+                "play_services": True}
         return base | changes
 
     def test_start_request_validation_rejects_unsafe_values(self):
@@ -1054,7 +1110,7 @@ class HelperTests(unittest.TestCase):
                             {"width": 0}, {"height": "720"}, {"media_percent": 101},
                             {"disposable": True}, {"compositor": "relative/gamescope"},
                             {"compositor": "", "display": ""}, {"adb_vendor_keys": "a\nb"},
-                            {"magisk": "yes"}):
+                            {"magisk": "yes"}, {"play_services": "no"}):
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     wmruntime.validate_start_request(1000, self.request(**changes))
             with self.assertRaises(ValueError):

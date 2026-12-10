@@ -160,6 +160,35 @@ def disable_play_protect(guest):
         time.sleep(0.5)
 
 
+# Waydroid's GAPPS image is never Play Protect certified, so Google Play services
+# posts "This device isn't Play Protect certified" on every boot. A profile
+# without Play services disables these packages for user 0; the state lives in
+# the profile's data, and every boot sets it again to match the profile.
+GOOGLE_SERVICES = ("com.google.android.gms", "com.google.android.gsf", "com.android.vending")
+
+
+def set_google_services(guest, enabled):
+    installed = {line.removeprefix("package:") for line in guest("pm", "list", "packages").splitlines()}
+    packages = [package for package in GOOGLE_SERVICES if package in installed]
+    for package in packages:
+        if enabled:
+            guest("pm", "enable", "--user", "0", package)
+        else:
+            guest("pm", "disable-user", "--user", "0", package)
+    disabled = {line.removeprefix("package:") for line in guest("pm", "list", "packages", "-d").splitlines()}
+    wrong = [package for package in packages if (package in disabled) == enabled]
+    if wrong:
+        state = "enable" if enabled else "disable"
+        raise RuntimeError(f"Android did not {state} Google services: {', '.join(wrong)}")
+    return packages
+
+
+def disable_heads_up(guest):
+    # A pop-up notification covers the top of the screen and takes taps meant
+    # for the app under test.
+    guest("settings", "put", "global", "heads_up_notifications_enabled", "0")
+
+
 def disable_keyboards(guest):
     # Disabling the IME service keeps Android from selecting a fallback IME,
     # including a voice-only service, when the active keyboard is removed.

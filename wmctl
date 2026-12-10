@@ -46,6 +46,7 @@ class Profile:
     imported_stock: bool = False
     testing: bool = False
     disposable: bool = False
+    gapps: bool = True
 
     @property
     def backend(self):
@@ -81,6 +82,7 @@ class Profile:
             "imported_stock": self.imported_stock,
             "testing": self.testing,
             "disposable": self.disposable,
+            "gapps": self.gapps,
             "configured_height": self.height,
             "android_display": {
                 "persist.waydroid.width": self.width,
@@ -122,8 +124,9 @@ def load_profiles(path):
         headless = entry.get("headless", True)
         testing = entry.get("testing", False)
         disposable = entry.get("disposable", False)
-        if any(type(value) is not bool for value in (imported, headless, testing, disposable)):
-            raise ValueError(f"{name}: imported_stock, headless, testing and disposable must be booleans")
+        gapps = entry.get("gapps", True)
+        if any(type(value) is not bool for value in (imported, headless, testing, disposable, gapps)):
+            raise ValueError(f"{name}: imported_stock, headless, testing, disposable and gapps must be booleans")
         if imported and testing:
             raise ValueError(f"{name}: imported stock profiles cannot join the testing pool")
         if name == "default" or not PROFILE_NAME.fullmatch(name):
@@ -154,7 +157,7 @@ def load_profiles(path):
         if key is not None and not key.is_absolute():
             key = path.resolve().parent / key
         profiles[name] = Profile(name, instance, address, width, height, key, headless, imported, testing,
-                                 disposable)
+                                 disposable, gapps)
         instances.add(instance)
         addresses.add(address.ip)
     return images, profiles
@@ -234,6 +237,10 @@ def new_profile(config, args, import_stock=False):
         values = {"instance": instance, "address": address, "width": args.width,
                   "height": args.height, "headless": args.headless,
                   "imported_stock": import_stock, "testing": getattr(args, "testing", False)}
+        if not import_stock:
+            # New profiles boot the VANILLA image (no Google apps) unless asked;
+            # an imported stock profile (the personal rok one) keeps GAPPS.
+            values["gapps"] = getattr(args, "gapps", False)
         if args.adb_public_key is not None:
             values["adb_public_key"] = args.adb_public_key
         if disposable:
@@ -624,6 +631,32 @@ def audio_percent(value):
     return percent
 
 
+def vanilla_images(path):
+    """images.vanilla_directory: the VANILLA (no Google apps) system and vendor images, if installed."""
+    with path.open("rb") as handle:
+        value = tomllib.load(handle)["images"].get("vanilla_directory")
+    if value is None:
+        return None
+    directory = Path(value)
+    if not directory.is_absolute():
+        raise ValueError("images.vanilla_directory must be an absolute path")
+    if all((directory / name).is_file() for name in runtime.IMAGE_FILES):
+        return directory
+    return None
+
+
+def boot_images(config, images, profile):
+    """GAPPS profiles boot images.directory; the others boot VANILLA, or GAPPS with Google services off."""
+    if profile.gapps:
+        return images
+    vanilla = vanilla_images(config)
+    if vanilla is not None:
+        return vanilla
+    print(f"{profile.name}: no VANILLA images (images.vanilla_directory); booting GAPPS with Google "
+          "services disabled", file=sys.stderr)
+    return images
+
+
 def start_profile(args, images, profile):
     backend = profile.backend
     headless = args.headless
@@ -645,6 +678,7 @@ def start_profile(args, images, profile):
     elif args.orientation == "landscape":
         width, height = max(width, height), min(width, height)
     display = None if profile.headless else runtime.wayland_socket()
+    images = boot_images(args.config, images, profile)
     for passed, detail in check_host(images, [replace(profile, width=width, height=height)]):
         if passed is False:
             raise ValueError(f"preflight failed: {detail}")
@@ -654,7 +688,7 @@ def start_profile(args, images, profile):
     try:
         runtime.start(backend, images, profile.address, width, height,
                       display, adb_key, wmandroid.MAGISK_INIT, profile.imported_stock,
-                      args.percent)
+                      args.percent, profile.gapps)
     except subprocess.SubprocessError as error:
         raise RuntimeError(f"{profile.name} failed to start. Run wmctl logs {profile.name}") from error
     finally:
@@ -714,6 +748,8 @@ def main():
         if command == "add":
             create.add_argument("--testing", action="store_true", help="include the new profile in the testing pool")
             create.add_argument("--disposable", action="store_true", help="allow deleting this profile and its data")
+            create.add_argument("--gapps", action="store_true",
+                                help="boot the GAPPS image (new profiles boot VANILLA, without Google apps)")
     rename = commands.add_parser("rename", help="change a profile name and keep its Android data")
     rename.add_argument("profile")
     rename.add_argument("new_name")

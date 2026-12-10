@@ -250,7 +250,7 @@ wmctl delete -f farm-bot                               # force-delete a non-disp
 | `wmctl logs PROFILE` | Show the profile's systemd journal |
 | `wmctl attach PROFILE` | Raise the window, or open a scrcpy viewer for a headless profile |
 | `wmctl enable\|disable PROFILE [--now]` | Turn systemd autostart on or off |
-| `wmctl add\|create PROFILE` | Register a profile (`--testing`, `--disposable`, `--address`, `--adb-public-key`) |
+| `wmctl add\|create PROFILE` | Register a profile (`--testing`, `--disposable`, `--gapps`, `--address`, `--adb-public-key`). New profiles boot the VANILLA image unless `--gapps` is given |
 | `wmctl import-stock PROFILE` | Clone your stopped stock Waydroid data into a managed profile |
 | `wmctl rename OLD NEW` | Rename and keep data, IP and instance ID |
 | `wmctl delete [-f] PROFILE` | Delete a stopped disposable profile and its data (`-f` also deletes non-disposable profiles) |
@@ -376,6 +376,7 @@ wmctl start tablet --width 1080 --height 1920 --orientation portrait --mute
 
 - **Magisk** comes from the bootstrap installed in [Step 2](#step-2--root-waydroid-with-magisk). Startup installs the full Magisk app (replacing the boot stub). Apps request `su` through Magisk's normal prompt, and the authenticated ADB shell is granted `su`.
 - **ADB without prompts.** Startup trusts `adb_public_key` from the profile, or your `~/.android/adbkey.pub`. Each profile also gets a private host ADB server that `wmctl adb` and MCP use.
+- **No Google apps by default.** New profiles boot `images.vanilla_directory` (VANILLA, `gapps = false`), so no "device isn't Play Protect certified" notification appears. `--gapps` (or `gapps = true`) boots the GAPPS images; imported stock profiles and older entries without the key keep GAPPS. If the VANILLA images are missing, a `gapps = false` profile boots GAPPS with Google Play services, the Services Framework and the Play Store disabled. Heads-up pop-ups are off on every profile except imported stock ones.
 - **App scanning off.** Google Play Protect scanning, unknown-app uploads and ADB install verification are disabled and checked at every boot. Signature, compatibility and permission checks still apply.
 - **Clean keyboard input.** Android's on-screen keyboard and voice-input services are disabled, and the Left/Right Meta keys are unmapped, so `Super+<key>` stays with your compositor.
 

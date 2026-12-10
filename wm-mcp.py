@@ -337,8 +337,10 @@ def server_for(config, allowed_profile, testing_agent):
         @mcp.tool()
         async def waydroid_add_profile(profile: str, width: int = 1280, height: int = 720,
                                        headless: bool = True, address: str | None = None,
-                                       testing: bool = True, disposable: bool = True) -> str:
-            """Create a disposable profile prefixed with your agent name. Auto-deleted on release or server exit."""
+                                       testing: bool = True, disposable: bool = True,
+                                       gapps: bool = False) -> str:
+            """Create a disposable profile prefixed with your agent name. Auto-deleted on release or server exit.
+            It boots the VANILLA image (no Google apps, no Play Protect notification); gapps=true boots GAPPS."""
             require_agent_profile_name(profile)
             if not testing:
                 raise ToolError("Testing agents must create testing profiles (testing=true).")
@@ -349,6 +351,8 @@ def server_for(config, allowed_profile, testing_agent):
             if address:
                 options.extend(("--address", address))
             options.extend(("--testing", "--disposable"))
+            if gapps:
+                options.append("--gapps")
             async with profile_gate(profile):
                 result = await wmctl("add", *options, "--", profile)
                 async with state_gate:
