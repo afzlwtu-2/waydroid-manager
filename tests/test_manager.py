@@ -24,6 +24,9 @@ import wmworkarea
 HAS_MCP = importlib.util.find_spec("mcp") is not None
 
 ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = Path(__file__).resolve().with_name("profiles.fixture.toml")
+# Commands without --config read the fixture, never the live profiles.toml.
+os.environ["WMCTL_CONFIG"] = str(FIXTURE)
 
 
 def run(*args, env=None):
@@ -88,7 +91,7 @@ class ProfileTests(unittest.TestCase):
     @unittest.skipIf(os.getuid() == 0, "profile rename is a desktop-user command")
     def test_rename_preserves_identity_and_rejects_duplicate_names(self):
         old = '[ "profiles" . "rok" ] # preserve this comment'
-        original = (ROOT / "profiles.toml").read_text().replace("[profiles.rok]", old)
+        original = (FIXTURE).read_text().replace("[profiles.rok]", old)
         with TemporaryDirectory() as temporary:
             config = Path(temporary) / "profiles.toml"
             config.write_text(original)
@@ -108,7 +111,7 @@ class ProfileTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             directory = Path(temporary)
             config = directory / "profiles.toml"
-            config.write_text((ROOT / "profiles.toml").read_text())
+            config.write_text((FIXTURE).read_text())
             calls = directory / "calls"
             stub = directory / "systemctl"
             stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {calls}\n")
@@ -146,7 +149,7 @@ class ProfileTests(unittest.TestCase):
             self.assertNotEqual(invalid.returncode, 0)
 
     def test_rejects_invalid_shared_network_addresses_and_reserved_name(self):
-        config = (ROOT / "profiles.toml").read_text().split("[profiles.rok]", 1)[0]
+        config = (FIXTURE).read_text().split("[profiles.rok]", 1)[0]
         invalid = [
             ("192.168.233.12", "192.168.233.11", "duplicate address"),
             ("192.168.233.12", "192.168.240.20", "overlaps"),
@@ -201,7 +204,7 @@ class DisposableTests(unittest.TestCase):
         temporary = self.enterContext(TemporaryDirectory())
         self.root = Path(temporary)
         self.config = self.root / "profiles.toml"
-        self.original = (ROOT / "profiles.toml").read_text()
+        self.original = (FIXTURE).read_text()
         self.cli = runpy.run_path(str(ROOT / "wmctl"))
         self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}))
         self.enterContext(patch("wmlease.lock_path", side_effect=lambda name: self.root / f"{name}.lock"))
@@ -339,7 +342,7 @@ class DisposableTests(unittest.TestCase):
         self.assertEqual(self.config.read_text(), before)
 
     def test_idle_disposable_is_auto_deleted_after_two_hours_on_next_wmctl_command(self):
-        self.config.write_text((ROOT / "profiles.toml").read_text().split("[profiles.claude-circuit]", 1)[0])
+        self.config.write_text((FIXTURE).read_text().split("[profiles.claude-circuit]", 1)[0])
         profile = self.add_disposable()
         idle_file = wmruntime.disposable_idle_path(profile.backend)
         self.assertTrue(idle_file.is_file())
@@ -374,7 +377,7 @@ class DisposableTests(unittest.TestCase):
         self.assertNotIn(profile.name, remaining)
 
     def test_active_or_reserved_disposable_refreshes_idle_timer_and_is_not_deleted(self):
-        self.config.write_text((ROOT / "profiles.toml").read_text().split("[profiles.claude-circuit]", 1)[0])
+        self.config.write_text((FIXTURE).read_text().split("[profiles.claude-circuit]", 1)[0])
         first = self.add_disposable()
         result = run(ROOT / "wmctl", "--config", self.config, "add", "agent-other", "--disposable", "--testing")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1196,7 +1199,7 @@ class DashboardTests(unittest.TestCase):
         import wmui
         self.wmui = wmui
         with patch("wmui.Dashboard.describe_escalation", return_value={"mode": "test", "passwordless": True}):
-            self.dashboard = wmui.Dashboard(ROOT / "profiles.toml")
+            self.dashboard = wmui.Dashboard(FIXTURE)
         self.submitted = []
         self.dashboard.submit = lambda profile, action, argv, **kw: self.submitted.append((action, argv, kw)) or {}
 

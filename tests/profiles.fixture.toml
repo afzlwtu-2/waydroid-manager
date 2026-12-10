@@ -1,4 +1,5 @@
-# Managed profiles use the stock read-only images. The original stock data is retained.
+# Test fixture: two persistent testing profiles and the imported stock rok profile.
+# Independent of the live profiles.toml, which holds only rok and disposable profiles.
 [images]
 directory = "/var/lib/waydroid/images"
 

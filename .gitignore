@@ -1,3 +1,4 @@
 /.agent-session-lock
 /.agent-tmp-*
 __pycache__/
+profiles.toml
