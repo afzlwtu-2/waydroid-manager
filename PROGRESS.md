@@ -4,6 +4,13 @@ For agent-run maintenance, use headless Waydroid startup, including any
 required ROK restart. Open or attach a desktop window only on explicit
 request. Native windows disrupt the user's tiled COSMIC workspaces.
 
+2026-12-11T01:20Z (claude). `wmctl status` text output is now an aligned table: a dim
+header, a state with a dot (green ● running, dim ○ stopped, yellow starting/stopping, red ✕
+failed), image, "13 (LineageOS 20.0)" with a yellow ↑ when a newer image exists, short root
+("Magisk 26.3"), CPU, RAM, display (dim when not read live), media, and dim notes. One footer
+line names the newest Waydroid image per build. Colors only on a TTY without `NO_COLOR`;
+`--json` is unchanged. 60 tests pass.
+
 2026-12-11T01:03Z (claude). Renamed the imported personal profile `rok` to `main`
 (`wmctl rename`; instance `wmhome`, data and 192.168.233.1 kept; AGENTS.md updated). The old
 192.168.233.0/24 bridge stopped at 01:03:00Z once the user closed every instance, and its

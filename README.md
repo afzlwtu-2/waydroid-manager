@@ -53,9 +53,10 @@ phone is ready at 192.168.233.1:5555 (720x1280)
 tablet is ready at 192.168.233.2:5555 (1280x800)
 
 $ wmctl status
-phone    active (running)   192.168.233.1:5555   VANILLA   Android 13 (LineageOS 20.0 2026-09-27)   Magisk 0fe46c5a-delta (26301)   cpu 1.3% ram 342 MiB   720x1280 portrait    media 40%
-tablet   active (running)   192.168.233.2:5555   GAPPS     Android 13 (LineageOS 20.0 2026-09-27)   Magisk 0fe46c5a-delta (26301)   cpu 3.5% ram 1.7 GiB   1280x800 landscape   media 0% (muted)
-Latest Waydroid images: GAPPS LineageOS 20.0 (Android 13) 2026-09-27; VANILLA LineageOS 20.0 (Android 13) 2026-09-27
+PROFILE  STATE      ADB                 IMAGE    ANDROID              ROOT         CPU   RAM      DISPLAY   MEDIA
+phone    ● running  192.168.233.1:5555  VANILLA  13 (LineageOS 20.0)  Magisk 26.3  1.3%  342 MiB  720×1280  40%    available
+tablet   ● running  192.168.233.2:5555  GAPPS    13 (LineageOS 20.0)  Magisk 26.3  3.5%  1.7 GiB  1280×800  muted
+Latest Waydroid image: LineageOS 20.0 (Android 13), 2026-09-27 [GAPPS, VANILLA]
 ```
 
 ## ✨ Features

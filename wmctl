@@ -871,6 +871,54 @@ def gibibytes(count):
     return f"{count / 2**30:.1f} GiB" if count >= 2**30 else f"{count / 2**20:.0f} MiB"
 
 
+STATUS_COLUMNS = ("PROFILE", "STATE", "ADB", "IMAGE", "ANDROID", "ROOT", "CPU", "RAM", "DISPLAY", "MEDIA", "")
+STATE_WORDS = {"active": ("running", "32"), "inactive": ("stopped", "2"), "activating": ("starting", "33"),
+               "deactivating": ("stopping", "33"), "reloading": ("reloading", "33"), "failed": ("failed", "31")}
+STATE_DOTS = {"active": "●", "inactive": "○", "failed": "✕"}
+EDITION_SHORT = {"gapps": "GAPPS", "vanilla": "VANILLA", "gapps-no-services": "GAPPS, no GMS"}
+
+
+def paint(text, code, enabled):
+    return f"\033[{code}m{text}\033[0m" if enabled and code and text else text
+
+
+def render_table(headers, rows, color):
+    """Left-aligned columns two spaces apart; each cell is (text, ANSI SGR code)."""
+    widths = [max([len(header), *(len(row[index][0]) for row in rows)]) for index, header in enumerate(headers)]
+    lines = ["  ".join(paint(header, "2", color) + " " * (width - len(header))
+                       for header, width in zip(headers, widths))]
+    for row in rows:
+        lines.append("  ".join(paint(text, code, color) + " " * (width - len(text))
+                               for (text, code), width in zip(row, widths)))
+    return "\n".join(line.rstrip() for line in lines)
+
+
+def short_root(root):
+    """'Magisk 0fe46c5a-delta (26301)' -> 'Magisk 26.3'."""
+    if not root:
+        return "?"
+    match = re.fullmatch(r"(\S+) .*\((\d+)\)", root)
+    if not match:
+        return root
+    code = int(match.group(2))
+    return f"{match.group(1)} {code // 1000}.{code % 1000 // 100}"
+
+
+def status_footer(channels, updates):
+    """One line naming the newest Waydroid image per build, e.g. for both GAPPS and VANILLA."""
+    builds = {}
+    for channel, build in sorted(channels.items()):
+        if build:
+            key = (build["lineage_version"], build["datetime"])
+            builds.setdefault(key, []).append(channel)
+    parts = [f"LineageOS {lineage} (Android {wmandroid.android_version_for(lineage) or '?'}), "
+             f"{build_date(stamp)} [{', '.join(names)}]" for (lineage, stamp), names in builds.items()]
+    if not parts:
+        return None
+    footer = "Latest Waydroid image: " + "; ".join(parts)
+    return footer + ("  ↑ newer image available" if updates else "")
+
+
 def start_profile(args, images, profile):
     backend = profile.backend
     headless = args.headless
@@ -1096,7 +1144,7 @@ def main():
             return 0
         if args.command == "status":
             states = []
-            lines = []
+            rows = []
             channels = {}
             lifecycle = {profile.name: runtime.systemd_status(profile.backend) for profile in selected}
             running = {profile.name: profile.backend.unit for profile in selected
@@ -1169,46 +1217,45 @@ def main():
                                    "headless": (profile.backend.runtime / "wayland").is_dir()
                                    if active == "active" else profile.headless})
                 else:
-                    slot = ""
+                    word, tone = STATE_WORDS.get(active, (active, ""))
+                    notes = []
                     if profile.testing:
-                        slot = "\t" + ("available" if available else
-                                       "work-area height unavailable"
-                                       if active == "inactive" and not reserved_by and not can_size else
-                                       f"in use ({reserved_by})" if reserved_by else "in use")
+                        notes.append("available" if available else
+                                     "no work-area height"
+                                     if active == "inactive" and not reserved_by and not can_size else
+                                     f"in use by {reserved_by}" if reserved_by else "in use")
                     if profile.disposable:
-                        slot += "\tdisposable"
+                        notes.append("disposable")
                     if autostart_target(profile.name):
-                        slot += "\tautostart"
-                    display = f"{width}x{height} {orientation}" if height else "display unavailable"
-                    if display_source != "android":
-                        display += f" ({display_source})"
-                    audio = f"media {percent}%" if percent is not None else "media unavailable"
-                    if muted is True or percent == 0:
-                        audio += " (muted)"
-                    elif percent is not None and muted is None:
-                        audio += " (mute unknown)"
-                    android = "Android ?"
+                        notes.append("autostart")
+                    android = "?"
                     if info.get("android_version"):
-                        android = f"Android {info['android_version']}"
+                        android = info["android_version"]
                         if info.get("lineage_version"):
-                            android += f" (LineageOS {info['lineage_version']}"
-                            android += f" {build_date(info['build_utc'])})" if info.get("build_utc") else ")"
-                    if update:
-                        android += f", update {build_date(latest['datetime'])}"
-                    root = info.get("root") or "root ?"
-                    load = f"cpu {cpu:g}% ram {gibibytes(memory)}" if cpu is not None else "cpu - ram -"
-                    lines.append(f"{profile.name}\t{active} ({substate})\t{target}\t{EDITION_LABELS[edition]}"
-                                 f"\t{android}\t{root}\t{load}\t{display}\t{audio}{slot}")
+                            android += f" (LineageOS {info['lineage_version']})"
+                    media = ("muted" if muted is True or percent == 0 else f"{percent}%"
+                             if percent is not None else "–")
+                    rows.append([
+                        (profile.name, "1"), (f"{STATE_DOTS.get(active, '•')} {word}", tone),
+                        (target, ""), (EDITION_SHORT[edition], ""),
+                        (android + (" ↑" if update else ""), "33" if update else ""),
+                        (short_root(info.get("root")), ""),
+                        (f"{cpu:g}%" if cpu is not None else "–", ""),
+                        (gibibytes(memory) if memory is not None else "–", ""),
+                        (f"{width}×{height}" if height else "–", "" if display_source == "android" else "2"),
+                        (media, ""), (", ".join(notes), "2"),
+                    ])
             if args.json:
                 print(json.dumps(states))
                 return 0
-            print("\n".join(lines))
-            newest = [f"{channel} LineageOS {build['lineage_version']} "
-                      f"(Android {wmandroid.android_version_for(build['lineage_version']) or '?'}) "
-                      f"{build_date(build['datetime'])}"
-                      for channel, build in sorted(channels.items()) if build]
-            if newest:
-                print("Latest Waydroid images: " + "; ".join(newest))
+            color = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+            if not rows:
+                print("No profiles yet. Add one with: wmctl add NAME")
+                return 0
+            print(render_table(STATUS_COLUMNS, rows, color))
+            footer = status_footer(channels, any(cell[0].endswith(" ↑") for row in rows for cell in row[4:5]))
+            if footer:
+                print(paint(footer, "2", color))
             return 0
         if args.command == "mcp":
             if args.profile is not None and not args.profile:

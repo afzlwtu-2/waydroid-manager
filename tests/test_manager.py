@@ -635,9 +635,11 @@ class StatusTests(unittest.TestCase):
                             # Fixture entries without a gapps key keep GAPPS.
                             self.assertEqual((row["gapps"], row["edition"]), (True, "gapps"))
                         else:
-                            self.assertIn("\tGAPPS\t", output.getvalue())
-                            self.assertIn("1048x480 landscape\tmedia 33% (muted)" if state == "live"
-                                          else "media unavailable", output.getvalue())
+                            self.assertRegex(output.getvalue().splitlines()[1], r"^agent-1 +. \w+ +\S+ +GAPPS ")
+                            row = output.getvalue().splitlines()[1]
+                            self.assertRegex(row, r"1048×480 +muted" if state == "live" else r"480×1048 +–")
+                            self.assertIn({"live": "● running", "unavailable": "● running",
+                                           "stopped": "○ stopped"}[state], row)
                         if state == "stopped":
                             display.assert_not_called()
                             volume.assert_not_called()
@@ -738,10 +740,12 @@ class StatusTests(unittest.TestCase):
                          "latest_build_date": "2026-09-27", "update_available": True,
                          "cpu_percent": 12.5, "memory_bytes": 3 * 2**30})
                 else:
-                    text = output.getvalue()
-                    self.assertIn("\tAndroid 13 (LineageOS 20.0 2026-04-03), update 2026-09-27"
-                                  "\tMagisk 0fe46c5a-delta (28102)\tcpu 12.5% ram 3.0 GiB\t", text)
-                    self.assertIn("Latest Waydroid images: GAPPS LineageOS 20.0 (Android 13) 2026-09-27", text)
+                    header, row, footer = output.getvalue().splitlines()
+                    self.assertTrue(header.startswith("PROFILE  STATE "))
+                    self.assertEqual(header.index("ANDROID"), row.index("13 (LineageOS 20.0) ↑"))
+                    self.assertRegex(row, r"13 \(LineageOS 20\.0\) ↑ +Magisk 28\.1 +12\.5% +3\.0 GiB +1920×1080 ")
+                    self.assertEqual(footer, "Latest Waydroid image: LineageOS 20.0 (Android 13), 2026-09-27 "
+                                             "[GAPPS]  ↑ newer image available")
 
     def test_usage_sample_reports_cpu_of_one_core_and_memory(self):
         cli = runpy.run_path(str(ROOT / "wmctl"))
@@ -750,6 +754,19 @@ class StatusTests(unittest.TestCase):
         cli["sample_usage"].__globals__["cgroup_counters"] = lambda group: next(counters)
         with patch("time.sleep"), patch("time.monotonic", side_effect=lambda: next(clock)):
             self.assertEqual(cli["sample_usage"]({"p": "/g"}), {"p": (50.0, 200)})
+
+
+    def test_table_aligns_columns_and_colors_only_on_request(self):
+        cli = runpy.run_path(str(ROOT / "wmctl"))
+        rows = [[("a", "1"), ("● running", "32"), ("", "2")], [("long-name", ""), ("○ stopped", "2"), ("x", "")]]
+        plain = cli["render_table"](("PROFILE", "STATE", ""), rows, False)
+        self.assertEqual(plain.splitlines(), ["PROFILE    STATE", "a          ● running",
+                                              "long-name  ○ stopped  x"])
+        colored = cli["render_table"](("PROFILE", "STATE", ""), rows, True)
+        self.assertIn("\033[1ma\033[0m          \033[32m● running\033[0m", colored)
+        self.assertNotIn("\033[2m\033[0m", colored)
+        self.assertEqual(cli["short_root"]("Magisk 0fe46c5a-delta (26301)"), "Magisk 26.3")
+        self.assertEqual(cli["short_root"](None), "?")
 
 
 class AudioTests(unittest.TestCase):
