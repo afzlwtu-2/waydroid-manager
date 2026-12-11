@@ -14,8 +14,8 @@ The user's current request takes precedence.
 - For a fresh instance, call `waydroid_add_profile` with your `<agent>-<task>`
   name and `disposable: true`, then claim that name. Release it (which
   auto-stops and deletes session-created disposable profiles) or call
-  `waydroid_delete_profile` when done. Keep `agent-1`, `agent-2`, and `rok` as
-  persistent profiles.
+  `waydroid_delete_profile` when done. Keep `agent-1`, `agent-2`, and `main`
+  (the imported personal profile, formerly `rok`) as persistent profiles.
 - Start with one disposable profile and verify boot, resolution, networking and
   isolated cleanup alongside the personal window. Add the second profile after
   that check. Verify three-way operation, restart, failure cleanup and app state

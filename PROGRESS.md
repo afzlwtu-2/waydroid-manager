@@ -4,6 +4,17 @@ For agent-run maintenance, use headless Waydroid startup, including any
 required ROK restart. Open or attach a desktop window only on explicit
 request. Native windows disrupt the user's tiled COSMIC workspaces.
 
+2026-12-11T01:00Z (claude). Renamed the imported personal profile `rok` to `main`
+(`wmctl rename`; instance `wmhome`, data and 192.168.233.1 kept; AGENTS.md updated).
+**Pending job:** background watcher (claude task `bjjanggas`, this session) polls every 30 s,
+for up to 48 h, until `wmctl-network-1000-192.168.233.0.service` (the old /24 bridge) is
+inactive. **Next step when it fires:** `wmctl start main --headless`, then check the guest has
+`192.168.233.1/23` and reaches 192.168.232.2 and the internet. Run `wmctl status main` for
+versions and CPU/RAM, then `wmctl stop main` (it was stopped before). Pending outside this
+repo: `reverse-eng/rok/scripts/run_panel_client.py` uses `OFFICIAL_PROFILE` (`rok`) with
+`wmctl plan` and allowlists `192.168.233.10:5555`. It now fails closed (refuses
+`--allow-unrenamed-package`) until it uses `main` and `192.168.233.1:5555`.
+
 2026-12-11T00:57Z (claude). **rok at 192.168.233.1, counting addresses, richer status,
 claim fixes** (`93fc9a4`, merged to main, not pushed). An odd /24 now has a /23 link: the
 bridge, slirp gateway and DNS sit at 192.168.232.1-.3 (slirp4netns fixes gateway .2 and DNS
