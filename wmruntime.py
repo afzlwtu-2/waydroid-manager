@@ -93,14 +93,59 @@ class Instance:
         return [f"lxc-{action}", "-P", self.lxc, "-n", self.name, *options]
 
 
+def link_network(subnet):
+    """The on-link network that carries the profiles of the /24 `subnet`.
+
+    The host bridge, the slirp4netns gateway and its DNS forwarder take .1, .2 and .3 of the
+    link (slirp4netns fixes the last two). An odd /24 is the upper half of its /23, so the link
+    is that /23 and they sit in the even /24 below it, which leaves .1 to .254 of the odd /24
+    for profiles. An even /24 is its own link and profiles use .4 to .254.
+    """
+    if subnet.prefixlen == 24 and int(subnet.network_address) & 256:
+        return subnet.supernet()
+    return subnet
+
+
+def first_guest_host(subnet):
+    return 1 if link_network(subnet) != subnet else 4
+
+
+def guest_address_error(address):
+    """Explain why the IPv4Interface `address` cannot be a profile address, or return None."""
+    network = address.network
+    if network.prefixlen != 24 or not any(network.subnet_of(block) for block in PRIVATE_NETWORKS):
+        return "use a private IPv4 /24 address"
+    first = first_guest_host(network)
+    if not first <= int(address.ip) - int(network.network_address) <= 254:
+        return f"use an address between .{first} and .254 of {network}"
+    return None
+
+
 @dataclass(frozen=True)
 class Network:
-    subnet: IPv4Network
+    subnet: IPv4Network  # the link: a profile /24, or the /23 of an odd one (see link_network)
     uid: int
+
+    @classmethod
+    def for_profiles(cls, subnet, uid):
+        return cls(link_network(subnet), uid)
 
     @property
     def unit_base(self):
-        return f"wmctl-network-{self.uid}-{self.subnet.network_address}"
+        suffix = "" if self.subnet.prefixlen == 24 else f"-{self.subnet.prefixlen}"
+        return f"wmctl-network-{self.uid}-{self.subnet.network_address}{suffix}"
+
+    @property
+    def host(self):
+        return self.subnet.network_address + 1
+
+    @property
+    def gateway(self):
+        return self.subnet.network_address + 2
+
+    @property
+    def dns(self):
+        return self.subnet.network_address + 3
 
     @property
     def unit(self):
@@ -289,10 +334,21 @@ def launch(uid, request):
         "TimeoutStopSec=25",
         f"ExecStopPost={systemd_command([*command, 'cleanup', address.network])}",
     )
+    started = time.time() - 1
+    try:
+        launch_unit(instance, properties, command, r)
+    except subprocess.CalledProcessError as error:
+        reason = failure_reason(instance, started)
+        if reason:
+            raise RuntimeError(f"{instance.unit} failed: {reason}") from error
+        raise
+
+
+def launch_unit(instance, properties, command, r):
     run("systemd-run", "--unit", instance.unit, "--description", instance.tag,
         "--service-type=notify", "--collect", "--expand-environment=false",
         *(f"--property={entry}" for entry in properties),
-        *command, "serve", r["images"], str(address), str(r["width"]), str(r["height"]),
+        *command, "serve", r["images"], str(r["address"]), str(r["width"]), str(r["height"]),
         r["display"], r["adb_key"], r["adb_binary"], r["adb_vendor_keys"],
         MAGISK_INIT if r["magisk"] else "", r["compositor"],
         "yes" if r["imported_stock"] else "no",
@@ -349,10 +405,9 @@ def validate_start_request(uid, request):
                                            or not 0 <= r["media_percent"] <= 100):
         raise ValueError("media_percent must be from 0 to 100")
     address = IPv4Interface(r["address"])
-    network = address.network
-    if (network.prefixlen != 24 or not any(network.subnet_of(block) for block in PRIVATE_NETWORKS)
-            or not 4 <= int(address.ip) - int(network.network_address) <= 254):
-        raise ValueError("address must be .4 to .254 on a private IPv4 /24")
+    problem = guest_address_error(address)
+    if problem:
+        raise ValueError(f"invalid address: {problem}")
     r["address"] = address
     require_images(Path(r["images"]))
     if bool(r["display"]) == bool(r["compositor"]):
@@ -795,8 +850,22 @@ def network_lock():
         yield
 
 
-def join_network(instance, network, ip):
+def join_network(instance, address):
+    """Add the instance to the shared network of its /24, starting it if needed.
+
+    Returns the joined Network and its bridge ifindex."""
     with network_lock():
+        network = Network.for_profiles(address.network, instance.uid)
+        ip = address.ip
+        previous = Network(address.network, instance.uid)
+        if previous != network and systemd_status(previous)[0] != "inactive":
+            # Profiles started before odd /24s moved to a /23 link still run on the /24
+            # bridge. Join them there until the last one stops.
+            if int(ip) - int(address.network.network_address) < 4:
+                members = sorted(member.name for member in previous.members.iterdir())
+                raise ValueError(f"{ip} needs the {network.subnet} network; stop the profiles still "
+                                 f"on the {previous.subnet} network first ({', '.join(members)})")
+            network = previous
         overlap = overlapping_routes(network.subnet, network)
         if overlap:
             raise ValueError(f"{network.subnet} overlaps host routes: {', '.join(overlap)}")
@@ -818,7 +887,7 @@ def join_network(instance, network, ip):
                 raise ValueError(f"{ip} is already in use by instance {member.name}")
         with (network.members / instance.name).open("x") as member:
             member.write(str(ip))
-        return network_ifindex(network)
+        return network, network_ifindex(network)
 
 
 def leave_network(instance, network):
@@ -841,7 +910,7 @@ def start_network(network, children):
     bridge = network.bridge
     tap = f"wmt{bridge[4:]}"
     subnet = network.subnet
-    host, gateway, dns = (subnet.network_address + offset for offset in (1, 2, 3))
+    host, gateway, dns = network.host, network.gateway, network.dns
     network.members.mkdir(mode=0o700)
     hosts = network.runtime / "dhcp-hosts"
     hosts.write_text("".join(f"{guest_mac(ip)},id:*,{ip},infinite\n" for ip in subnet.hosts() if ip > dns))
@@ -1020,6 +1089,7 @@ def wait_for_boot(instance, children, address, width, height):
             pass
         time.sleep(1)
     else:
+        print(boot_diagnostics(instance), file=sys.stderr, flush=True)
         raise RuntimeError(f"Android did not boot with {address} within {BOOT_TIMEOUT} seconds")
 
     guest(instance, "wm", "size", f"{width}x{height}")
@@ -1033,6 +1103,46 @@ def wait_for_boot(instance, children, address, width, height):
         except OSError:
             time.sleep(1)
     raise RuntimeError(f"ADB endpoint {address.ip}:5555 did not open")
+
+
+BOOT_PROPERTIES = ("sys.boot_completed", "init.svc.servicemanager", "init.svc.hwservicemanager",
+                   "init.svc.surfaceflinger", "init.svc.zygote", "init.svc.vold",
+                   "init.svc.waydroid-net", "ro.build.flavor")
+
+
+def boot_diagnostics(instance):
+    """Describe a stalled boot for the journal: host memory, Android services and log tail."""
+    lines = ["Boot diagnostics:"]
+    try:
+        memory = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+        lines.append("host " + ", ".join(f"{key} {memory[key].strip()}"
+                                         for key in ("MemAvailable", "SwapFree") if key in memory))
+    except OSError:
+        pass
+    for prop in BOOT_PROPERTIES:
+        try:
+            lines.append(f"{prop}={guest(instance, 'getprop', prop, timeout=4)}")
+        except (OSError, subprocess.SubprocessError) as error:
+            lines.append(f"{prop}: unavailable ({type(error).__name__})")
+            break
+    else:
+        try:
+            log = guest(instance, "logcat", "-d", "-t", "60", "-b", "main,system,crash", timeout=8)
+            lines.extend(f"logcat: {line}" for line in log.splitlines()[-60:])
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "\n".join(lines)
+
+
+def failure_reason(instance, since):
+    """The last 'wmctl:' error a profile service logged since `since` (epoch seconds), if any."""
+    try:
+        log = output("journalctl", "--no-pager", "-o", "cat", "-u", instance.unit,
+                     f"--since=@{int(since)}", timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    reasons = [line.removeprefix("wmctl: ") for line in log.splitlines() if line.startswith("wmctl: ")]
+    return reasons[-1] if reasons else None
 
 
 def serve(instance, images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys,
@@ -1056,13 +1166,14 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
         session_socket = display.stat()
         rootfs = mount_images(instance, images)
         binderfs = mount_binder(instance)
-        network = Network(address.network, instance.uid)
-        ifindex = join_network(instance, network, address.ip)
+        network, ifindex = join_network(instance, address)
+        # Android reports the link prefix: /23 for an odd /24.
+        link_address = IPv4Interface(f"{address.ip}/{network.subnet.prefixlen}")
         write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key, magisk,
                                network, address.ip)
         lxc = subprocess.Popen(instance.lxc_command("start", "-F", "-l", "INFO", "-o", log))
         children.append(lxc)
-        wait_for_boot(instance, children, address, width, height)
+        wait_for_boot(instance, children, link_address, width, height)
         android = partial(guest, instance)
         wmandroid.set_google_services(android, play_services)
         wmandroid.disable_play_protect(android)
@@ -1085,6 +1196,7 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
                 print("Private ADB server did not open its socket.", file=sys.stderr, flush=True)
         print(f"Android ready at {address.ip}:5555 ({width}x{height})", flush=True)
         (instance.runtime / "display-size").write_text(f"{width} {height}\n")
+        (instance.runtime / "images").write_text(f"{images}\n")
         notify_ready(f"ADB {address.ip}")
         while True:
             time.sleep(1)
@@ -1125,8 +1237,8 @@ def main():
     if name == "network":
         subnet, = args
         network = Network(IPv4Network(subnet), int(uid))
-        if network.subnet.prefixlen != 24:
-            raise ValueError("expected an IPv4 /24 network")
+        if network.subnet.prefixlen not in (23, 24):
+            raise ValueError("expected an IPv4 /23 or /24 network")
         if action == "cleanup":
             cleanup_network(network)
         elif action == "serve" and os.environ.get("RUNTIME_DIRECTORY") == str(network.runtime):
@@ -1140,7 +1252,12 @@ def main():
     if action == "cleanup":
         if args:
             subnet, = args
-            leave_network(instance, Network(IPv4Network(subnet), instance.uid))
+            subnet = IPv4Network(subnet)
+            # The profile /24 maps to its link; it can also still be on a /24 bridge
+            # started before odd /24s moved to /23 links (see join_network).
+            for network in dict.fromkeys((Network.for_profiles(subnet, instance.uid),
+                                          Network(subnet, instance.uid))):
+                leave_network(instance, network)
         else:
             cleanup_network(instance)
         if DISPOSABLE_INSTANCE.fullmatch(name):

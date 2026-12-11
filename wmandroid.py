@@ -230,7 +230,51 @@ def configure_root(guest):
     if activity in guest(*resolve).splitlines():
         return
 
+    # On a first boot the package manager can publish the new activity late, or the daemon
+    # can put its stub back after the install. Check again for a while and reinstall.
     apk = "/system/etc/init/magisk/magisk.apk"
-    guest("pm", "install", "-r", "--user", "0", apk, timeout=30)
-    if activity not in guest(*resolve).splitlines():
-        raise RuntimeError("The full Magisk app did not become available to Android user 0")
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            result = guest("pm", "install", "-r", "--user", "0", apk, timeout=30)
+        except subprocess.CalledProcessError as error:
+            result = (error.stderr or error.stdout or str(error)).strip()
+        for _ in range(10):
+            resolved = guest(*resolve).splitlines()
+            if activity in resolved:
+                return
+            time.sleep(0.5)
+        if time.monotonic() >= deadline:
+            found = resolved[-1] if resolved else "nothing"
+            raise RuntimeError("The full Magisk app did not become available to Android user 0 "
+                               f"(pm install: {result or 'no output'}; launcher resolves to {found})")
+
+
+# LineageOS releases Waydroid has shipped, and the Android version each one is based on.
+LINEAGE_ANDROID = {"17.1": "10", "18.1": "11", "19.1": "12L", "20.0": "13", "21.0": "14",
+                   "22.1": "15", "22.2": "15", "23.0": "16"}
+
+
+def android_version_for(lineage):
+    """Android version of a LineageOS release such as '20.0', or None if unknown."""
+    if not lineage:
+        return None
+    return LINEAGE_ANDROID.get(lineage) or LINEAGE_ANDROID.get(lineage.split(".")[0] + ".0")
+
+
+def android_info(guest):
+    """Android, LineageOS and Magisk versions of a running profile."""
+    props = dict(re.findall(r"^\[([^\]]+)\]: \[([^\]]*)\]$", guest("getprop", timeout=8), re.M))
+    build = props.get("ro.build.date.utc", "")
+    info = {"android_version": props.get("ro.build.version.release") or None,
+            "lineage_version": props.get("ro.lineage.build.version") or None,
+            "build_utc": int(build) if build.isdecimal() else None,
+            "root": None}
+    try:
+        name, _, code = guest("sh", "-c", "magisk -v; magisk -V").partition("\n")
+    except (OSError, subprocess.SubprocessError):
+        return info
+    name = name.strip().split(":")[0]  # Kitsune Mask reports e.g. 0fe46c5a-delta:MAGISK:R
+    if name:
+        info["root"] = f"Magisk {name}" + (f" ({code.strip()})" if code.strip() else "")
+    return info

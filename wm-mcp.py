@@ -132,9 +132,9 @@ def server_for(config, allowed_profile, testing_agent):
             raise ToolError(message or f"wmctl {args[0]} exited with code {result.returncode}")
         return result
 
-    async def get_status(profile=None):
+    async def get_status(profile=None, *, full=False):
         selected = (profile,) if profile else ()
-        result = await wmctl("status", "--json", *selected, timeout=15)
+        result = await wmctl("status", "--json", *(() if full else ("--brief",)), *selected, timeout=30)
         return json.loads(result.stdout)
 
     async def release_one(profile, *, stop_required):
@@ -211,22 +211,22 @@ def server_for(config, allowed_profile, testing_agent):
         return await wmctl("adb", profile, *args, timeout=timeout)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=True)
-    async def waydroid_profiles() -> dict[str, list[dict[str, str | int | bool | None]]]:
-        """Show profile availability, reservations, disposable status, runtime state and ADB targets."""
-        profiles = await get_status(allowed_profile)
+    async def waydroid_profiles() -> dict[str, list[dict[str, str | int | float | bool | None]]]:
+        """Show profile availability, reservations, runtime state, ADB targets, image edition, Android/LineageOS/Magisk versions, the latest Waydroid image, and CPU/RAM use."""
+        profiles = await get_status(allowed_profile, full=True)
         return {"profiles": [profile for profile in profiles if not testing_agent or profile["testing"]]}
 
     if testing_agent:
         async def refresh_claimed(name, options, width, height, orientation, volume):
             status, = await get_status(name)
             if status["state"] == "inactive":
-                await wmctl("start", name, *options, timeout=255)
+                await start_with_retry(name, options)
                 status, = await get_status(name)
             elif width is not None or height is not None or orientation:
                 raise ToolError("Use waydroid_profile_action restart to resize the running test profile.")
             elif volume is not None:
                 raise ToolError("Use waydroid_volume to change audio on the running test profile.")
-            return {key: status[key] for key in ("profile", "adb_target", "width", "height", "headless")}
+            return {key: status[key] for key in ("profile", "adb_target", "width", "height", "headless", "edition")}
 
         async def reserve_candidate(profile, height):
             async with state_gate:
@@ -262,15 +262,49 @@ def server_for(config, allowed_profile, testing_agent):
                         raise
                     claiming.add(name)
                     return name, fd
+                if profile is not None:
+                    raise ToolError(unavailable_reason(profile, await get_status()))
                 raise ToolError("No requested test profile is available. Use waydroid_profiles to check availability.")
+
+        def unavailable_reason(profile, rows):
+            row = next((row for row in rows if row["profile"] == profile), None)
+            if row is None:
+                return (f"{profile} does not exist. Create it with waydroid_add_profile "
+                        "(profile name and disposable=true), then claim it.")
+            if not row["testing"]:
+                return f"{profile} is not a testing profile."
+            if row["reserved_by"]:
+                return f"{profile} is reserved by {row['reserved_by']}."
+            if row["state"] != "inactive":
+                return f"{profile} is {row['state']} outside this client; wait for it to stop or claim another."
+            if profile in claiming:
+                return f"{profile} is already being claimed by this client."
+            return f"{profile} is not available: pass a height (work-area height is unavailable)."
+
+        async def start_with_retry(name, options):
+            # A fresh profile occasionally stalls in its first boot; the second start
+            # normally succeeds. Retry once when the profile service itself failed.
+            try:
+                await wmctl("start", name, *options, timeout=255)
+            except ToolError as first:
+                if "Job for " not in str(first):
+                    raise
+                status, = await get_status(name)
+                if status["state"] != "inactive":
+                    raise
+                try:
+                    await wmctl("start", name, *options, timeout=255)
+                except ToolError as second:
+                    raise ToolError(f"{name} failed to boot twice.\nFirst attempt: {first}\n"
+                                    f"Second attempt: {second}") from second
 
         async def boot_claimed(name, fd, options):
             try:
-                await wmctl("start", name, *options, timeout=255)
+                await start_with_retry(name, options)
                 async with state_gate:
                     reservations[name] = fd
                 current, = await get_status(name)
-                return {key: current[key] for key in ("profile", "adb_target", "width", "height", "headless")}
+                return {key: current[key] for key in ("profile", "adb_target", "width", "height", "headless", "edition")}
             finally:
                 with anyio.CancelScope(shield=True):
                     async with state_gate:
@@ -335,12 +369,20 @@ def server_for(config, allowed_profile, testing_agent):
 
     if allowed_profile is None:
         @mcp.tool()
-        async def waydroid_add_profile(profile: str, width: int = 1280, height: int = 720,
+        async def waydroid_add_profile(profile: str | None = None, width: int = 1280, height: int = 720,
                                        headless: bool = True, address: str | None = None,
                                        testing: bool = True, disposable: bool = True,
-                                       gapps: bool = False) -> str:
+                                       gapps: bool = False, name: str | None = None) -> str:
             """Create a disposable profile prefixed with your agent name. Auto-deleted on release or server exit.
-            It boots the VANILLA image (no Google apps, no Play Protect notification); gapps=true boots GAPPS."""
+            It boots the VANILLA image (no Google apps, no Play Protect notification); gapps=true boots GAPPS.
+            `name` is accepted as an alias of `profile`."""
+            if profile is None or name is not None and name != profile:
+                if profile is not None:
+                    raise ToolError("Pass the new profile name once, as profile.")
+                profile = name
+            if not profile:
+                raise ToolError("Pass the new profile name as profile, for example "
+                                f"{agent_prefix}task.")
             require_agent_profile_name(profile)
             if not testing:
                 raise ToolError("Testing agents must create testing profiles (testing=true).")

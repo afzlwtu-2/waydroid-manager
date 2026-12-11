@@ -7,10 +7,11 @@ from dataclasses import dataclass, replace
 import fcntl
 from functools import partial
 import hashlib
-from ipaddress import IPv4Interface, IPv4Network, ip_interface
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network, ip_interface
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import shutil
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import urllib.request
 import wmandroid
 import wmlease
 import wmruntime as runtime
@@ -58,7 +60,12 @@ class Profile:
 
     @property
     def network(self):
-        return runtime.Network(self.address.network, os.getuid())
+        return runtime.Network.for_profiles(self.address.network, os.getuid())
+
+    @property
+    def networks(self):
+        """Its network, plus the /24 bridge an odd /24 used before it moved to a /23 link."""
+        return tuple(dict.fromkeys((self.network, runtime.Network(self.address.network, os.getuid()))))
 
     @property
     def display_height(self):
@@ -75,8 +82,9 @@ class Profile:
             "writable_overlay_dir": str(backend.state / "overlay"),
             "bridge": self.network.bridge,
             "address": str(self.address),
-            "host_address": str(self.address.network.network_address + 1),
-            "gateway": str(self.address.network.network_address + 2),
+            "link": str(self.network.subnet),
+            "host_address": str(self.network.host),
+            "gateway": str(self.network.gateway),
             "adb_target": self.adb_target,
             "headless": self.headless,
             "imported_stock": self.imported_stock,
@@ -101,7 +109,7 @@ def configured_subnet(config):
     subnet = IPv4Network(value)
     if subnet.prefixlen != 24 or not any(subnet.subnet_of(network) for network in PRIVATE_NETWORKS):
         raise ValueError("network.subnet must be a private IPv4 /24")
-    if subnet == STOCK_NETWORK:
+    if runtime.link_network(subnet).overlaps(STOCK_NETWORK):
         raise ValueError(f"network.subnet overlaps the stock Waydroid subnet {STOCK_NETWORK}")
     return subnet
 
@@ -139,11 +147,11 @@ def load_profiles(path):
         if instance in instances:
             raise ValueError(f"{name}: duplicate instance {instance}")
         address = ip_interface(entry["address"])
-        if (not isinstance(address, IPv4Interface) or address.network.prefixlen != 24
-                or not any(address.network.subnet_of(network) for network in PRIVATE_NETWORKS)
-                or not 4 <= int(address.ip) - int(address.network.network_address) <= 254):
-            raise ValueError(f"{name}: use a private IPv4 /24 address between .4 and .254")
-        if address.network == STOCK_NETWORK:
+        problem = (runtime.guest_address_error(address) if isinstance(address, IPv4Interface)
+                   else "use a private IPv4 /24 address")
+        if problem:
+            raise ValueError(f"{name}: {problem}")
+        if runtime.link_network(address.network).overlaps(STOCK_NETWORK):
             raise ValueError(f"{name}: {address.network} overlaps the stock Waydroid subnet")
         if subnet is not None and address.network != subnet:
             raise ValueError(f"{name}: address must be on {subnet}")
@@ -189,22 +197,54 @@ def staged_config(config, text):
             draft.unlink(missing_ok=True)
 
 
+def last_address_path(subnet):
+    return runtime.state_dir() / f"last-address-{subnet.network_address}"
+
+
+def last_address(subnet):
+    try:
+        ip = IPv4Address(last_address_path(subnet).read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return ip if ip in subnet else None
+
+
+def remember_address(address):
+    path = last_address_path(address.network)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".last-address-", delete=False) as handle:
+        handle.write(f"{address.ip}\n")
+    os.replace(handle.name, path)
+
+
 def allocate_address(subnet, profiles):
+    """Give a new profile the address after the last one handed out on its subnet.
+
+    Addresses count up from the first guest address (.1 on an odd /24, .4 on an even
+    one) past the highest address in use, so a deleted profile's address is not reused
+    at once. After .254 the count starts again at the lowest free address.
+    """
     taken_subnets = {profile.address.network for profile in profiles.values()}
     if subnet is None and len(taken_subnets) == 1:
         subnet, = taken_subnets
     if subnet is not None:
         taken = {profile.address.ip for profile in profiles.values()}
-        for host in range(4, 255):
+        base = int(subnet.network_address)
+        first = runtime.first_guest_host(subnet)
+        used = [int(ip) - base for ip in taken | {last_address(subnet)} if ip is not None and ip in subnet]
+        start = max([first - 1, *used]) + 1
+        for host in [*range(start, 255), *range(first, start)]:
             ip = subnet.network_address + host
-            if ip not in taken:
+            if host >= first and ip not in taken:
                 return f"{ip}/{subnet.prefixlen}"
         raise ValueError(f"no available guest address on {subnet}")
 
-    for suffix in range(231, 255):
-        candidate = IPv4Interface(f"192.168.{suffix}.10/24")
-        if (candidate.network != STOCK_NETWORK and candidate.network not in taken_subnets
-                and not runtime.overlapping_routes(candidate.network)):
+    taken_links = {runtime.link_network(network) for network in taken_subnets}
+    for suffix in range(231, 255, 2):
+        candidate = IPv4Interface(f"192.168.{suffix}.1/24")
+        link = runtime.link_network(candidate.network)
+        if (not link.overlaps(STOCK_NETWORK) and not any(link.overlaps(other) for other in taken_links)
+                and not runtime.overlapping_routes(link)):
             return str(candidate)
     raise ValueError("no available automatic subnet; specify --address")
 
@@ -250,13 +290,14 @@ def new_profile(config, args, import_stock=False):
         with staged_config(config, text.rstrip() + "\n" + entry) as draft:
             _, updated = load_profiles(draft)
             profile = updated[args.profile]
-            occupied = runtime.overlapping_routes(profile.address.network, profile.network)
+            occupied = runtime.overlapping_routes(profile.network.subnet, *profile.networks)
             if occupied:
-                raise ValueError(f"{profile.address.network} overlaps host routes: {', '.join(occupied)}")
+                raise ValueError(f"{profile.network.subnet} overlaps host routes: {', '.join(occupied)}")
             if import_stock:
                 runtime.import_stock(profile.backend, images)
             os.replace(draft, config)
             os.fsync(guard)
+            remember_address(profile.address)
             if profile.disposable:
                 runtime.record_disposable_activity(profile.backend)
             return profile
@@ -363,6 +404,7 @@ def _delete_profile(config, name, testing_only, force=False, stale_before=None):
                     os.replace(draft, config)
                     os.fsync(guard)
                 runtime.delete_adb_keys(profile.backend)
+                android_info_path(profile.instance).unlink(missing_ok=True)
                 runtime.clear_disposable_activity(profile.backend)
                 return True
             finally:
@@ -472,9 +514,9 @@ def check_host(images, profiles):
             checks.append((height is not None and height <= 9999,
                            f"{profile.name} work-area height {height or '(unavailable)'}"))
         backend = profile.backend
-        occupied = runtime.overlapping_routes(profile.address.network, profile.network, backend)
+        occupied = runtime.overlapping_routes(profile.network.subnet, *profile.networks, backend)
         detail = f" overlaps {', '.join(occupied)}" if occupied else " is available"
-        checks.append((not occupied, f"{profile.name} subnet {profile.address.network}{detail}"))
+        checks.append((not occupied, f"{profile.name} network {profile.network.subnet}{detail}"))
         if profile.adb_key:
             try:
                 runtime.adb_public_key(profile.adb_key)
@@ -631,8 +673,8 @@ def audio_percent(value):
     return percent
 
 
-def vanilla_images(path):
-    """images.vanilla_directory: the VANILLA (no Google apps) system and vendor images, if installed."""
+def vanilla_directory(path):
+    """The configured images.vanilla_directory, installed or not."""
     with path.open("rb") as handle:
         value = tomllib.load(handle)["images"].get("vanilla_directory")
     if value is None:
@@ -640,9 +682,37 @@ def vanilla_images(path):
     directory = Path(value)
     if not directory.is_absolute():
         raise ValueError("images.vanilla_directory must be an absolute path")
-    if all((directory / name).is_file() for name in runtime.IMAGE_FILES):
+    return directory
+
+
+def vanilla_images(path):
+    """images.vanilla_directory: the VANILLA (no Google apps) system and vendor images, if installed."""
+    directory = vanilla_directory(path)
+    if directory is not None and all((directory / name).is_file() for name in runtime.IMAGE_FILES):
         return directory
     return None
+
+
+EDITION_LABELS = {"gapps": "GAPPS", "vanilla": "VANILLA", "gapps-no-services": "GAPPS (Google services off)"}
+
+
+def image_edition(config, profile, active):
+    """What the profile boots: 'gapps', 'vanilla', or 'gapps-no-services' (VANILLA asked for
+    but not installed). A running profile reports the images it booted with."""
+    vanilla = vanilla_directory(config)
+    booted = None
+    if active != "inactive":
+        try:
+            booted = Path((profile.backend.runtime / "images").read_text().strip())
+        except OSError:
+            pass
+    if booted is not None:
+        if booted == vanilla:
+            return "vanilla"
+        return "gapps" if profile.gapps else "gapps-no-services"
+    if profile.gapps:
+        return "gapps"
+    return "vanilla" if vanilla_images(config) else "gapps-no-services"
 
 
 def boot_images(config, images, profile):
@@ -655,6 +725,150 @@ def boot_images(config, images, profile):
     print(f"{profile.name}: no VANILLA images (images.vanilla_directory); booting GAPPS with Google "
           "services disabled", file=sys.stderr)
     return images
+
+
+OTA_URL = "https://ota.waydro.id/system/lineage/waydroid_{arch}/{channel}.json"
+OTA_ARCH = {"x86_64": "x86_64", "aarch64": "arm64", "armv7l": "arm", "i686": "x86"}
+OTA_MAX_AGE = 6 * 60 * 60
+OTA_RETRY = 30 * 60
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".tmp-", delete=False) as handle:
+        json.dump(value, handle)
+    os.replace(handle.name, path)
+
+
+def ota_channel(edition):
+    return "VANILLA" if edition == "vanilla" else "GAPPS"
+
+
+def latest_waydroid(channel, refresh=True):
+    """The newest Waydroid system image on an OTA channel ('GAPPS' or 'VANILLA').
+
+    The answer is cached for 6 hours; a failed check is retried after 30 minutes."""
+    path = runtime.state_dir() / f"ota-{channel}.json"
+    cached = read_json(path) or {}
+    age = time.time() - cached.get("checked", 0)
+    arch = OTA_ARCH.get(platform.machine())
+    refresh = refresh and os.environ.get("WMCTL_NO_UPDATE_CHECK") != "1"
+    if refresh and arch and age > (OTA_MAX_AGE if "datetime" in cached else OTA_RETRY):
+        try:
+            request = urllib.request.Request(OTA_URL.format(arch=arch, channel=channel),
+                                             headers={"User-Agent": "waydroid-manager"})
+            with urllib.request.urlopen(request, timeout=4) as response:
+                newest = max(json.load(response)["response"], key=lambda build: build["datetime"])
+            cached = {"datetime": int(newest["datetime"]), "lineage_version": str(newest["version"]),
+                      "filename": str(newest["filename"])}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        cached["checked"] = time.time()
+        write_json(path, cached)
+    return cached if "datetime" in cached else None
+
+
+def android_info_path(instance):
+    return runtime.state_dir() / "android-info" / f"{instance}.json"
+
+
+def unit_details(units):
+    """Map unit name -> {ControlGroup, InvocationID} with one systemctl call."""
+    if not units:
+        return {}
+    try:
+        text = runtime.output("systemctl", "show", *units, "--property=Id", "--property=ControlGroup",
+                              "--property=InvocationID", timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    details = {}
+    for block in text.split("\n\n"):
+        values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if values.get("Id"):
+            details[values["Id"]] = values
+    return details
+
+
+def cgroup_counters(group):
+    base = Path("/sys/fs/cgroup") / group.lstrip("/")
+    try:
+        cpu = dict(line.split() for line in (base / "cpu.stat").read_text().splitlines())
+        return int(cpu["usage_usec"]), int((base / "memory.current").read_text())
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def sample_usage(groups, interval=0.5):
+    """CPU (percent of one core, like top) and memory bytes of each cgroup over `interval`."""
+    first = {name: cgroup_counters(group) for name, group in groups.items()}
+    started = time.monotonic()
+    if any(first.values()):
+        time.sleep(interval)
+    elapsed = time.monotonic() - started
+    usage = {}
+    for name, group in groups.items():
+        second = cgroup_counters(group)
+        if first[name] and second and elapsed > 0:
+            usage[name] = (round(max(0, second[0] - first[name][0]) / (elapsed * 1e6) * 100, 1), second[1])
+    return usage
+
+
+def android_details(config, images, profile, active, invocation, edition, query):
+    """Android, LineageOS and Magisk versions of a profile.
+
+    A running profile is asked once per boot (when `query` allows it). A stopped one reports
+    what its boot images held when a profile last ran them, or else its own last boot."""
+    path = android_info_path(profile.instance)
+    cached = read_json(path)
+    image_cache = runtime.state_dir() / "android-info" / "images.json"
+    if active == "active" and invocation:
+        if cached and cached.get("invocation") == invocation:
+            return cached
+        if not query:
+            return None
+        try:
+            info = wmandroid.android_info(partial(runtime.guest, profile.backend))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return None
+        if not info["android_version"]:
+            return None
+        info["invocation"] = invocation
+        write_json(path, info)
+        try:
+            booted = Path((profile.backend.runtime / "images").read_text().strip())
+            system = (booted / "system.img").stat()
+        except OSError:
+            return info
+        known = read_json(image_cache) or {}
+        known[str(booted)] = {"size": system.st_size, "mtime_ns": system.st_mtime_ns,
+                              **{key: info[key] for key in ("android_version", "lineage_version",
+                                                            "build_utc", "root")}}
+        write_json(image_cache, known)
+        return info
+    directory = (vanilla_directory(config) if edition == "vanilla" else None) or images
+    entry = (read_json(image_cache) or {}).get(str(directory))
+    try:
+        system = (directory / "system.img").stat()
+        if entry and (entry["size"], entry["mtime_ns"]) == (system.st_size, system.st_mtime_ns):
+            return entry
+    except (OSError, KeyError, TypeError):
+        pass
+    return cached
+
+
+def build_date(timestamp):
+    return time.strftime("%Y-%m-%d", time.gmtime(timestamp)) if timestamp else None
+
+
+def gibibytes(count):
+    return f"{count / 2**30:.1f} GiB" if count >= 2**30 else f"{count / 2**20:.0f} MiB"
 
 
 def start_profile(args, images, profile):
@@ -708,6 +922,8 @@ def main():
     status = commands.add_parser("status", help="show runtime, display, media audio and ADB state")
     status.add_argument("profile", nargs="?")
     status.add_argument("--json", action="store_true", help="emit machine-readable profile state")
+    status.add_argument("--brief", action="store_true",
+                        help="skip CPU sampling, the Waydroid update check and new Android version queries")
     for command, help_text in (
         ("start", "boot a profile headless unless a window is requested"),
         ("stop", "stop a profile and keep its Android data"),
@@ -820,7 +1036,8 @@ def main():
                 raise ValueError("run wmctl as your desktop user")
             profile = new_profile(args.config, args, import_stock=args.command == "import-stock")
             height = profile.display_height or "work-area height"
-            print(f"{profile.name} added at {profile.adb_target} ({profile.width}x{height})")
+            edition = EDITION_LABELS[image_edition(args.config, profile, "inactive")]
+            print(f"{profile.name} added at {profile.adb_target} ({profile.width}x{height}, {edition})")
             return 0
         if args.command == "rename":
             if os.getuid() == 0:
@@ -879,8 +1096,17 @@ def main():
             return 0
         if args.command == "status":
             states = []
+            lines = []
+            channels = {}
+            lifecycle = {profile.name: runtime.systemd_status(profile.backend) for profile in selected}
+            running = {profile.name: profile.backend.unit for profile in selected
+                       if lifecycle[profile.name][0] == "active"}
+            details = unit_details(list(running.values()))
+            usage = {} if args.brief else sample_usage(
+                {name: details[unit]["ControlGroup"] for name, unit in running.items()
+                 if details.get(unit, {}).get("ControlGroup")})
             for profile in selected:
-                active, substate, target = runtime.systemd_status(profile.backend)
+                active, substate, target = lifecycle[profile.name]
                 target = target or profile.adb_target
                 reserved_by = wmlease.owner(profile.instance) if profile.testing else None
                 size = runtime.display_size(profile.backend) if active == "active" else None
@@ -906,10 +1132,32 @@ def main():
                                "landscape" if width > height else "portrait") if height else None
                 can_size = height is not None and height <= 9999
                 available = profile.testing and active == "inactive" and reserved_by is None and can_size
+                edition = image_edition(args.config, profile, active)
+                invocation = details.get(running.get(profile.name), {}).get("InvocationID")
+                info = android_details(args.config, images, profile, active, invocation, edition,
+                                       query=not args.brief) or {}
+                channel = ota_channel(edition)
+                if channel not in channels:
+                    channels[channel] = latest_waydroid(channel, refresh=not args.brief)
+                latest = channels[channel]
+                update = (latest["datetime"] > info["build_utc"]
+                          if latest and info.get("build_utc") else None)
+                cpu, memory = usage.get(profile.name, (None, None))
                 if args.json:
                     states.append({"profile": profile.name, "state": active, "substate": substate,
                                    "instance": profile.instance, "testing": profile.testing,
                                    "disposable": profile.disposable,
+                                   "gapps": profile.gapps, "edition": edition,
+                                   "android_version": info.get("android_version"),
+                                   "lineage_version": info.get("lineage_version"),
+                                   "build_date": build_date(info.get("build_utc")),
+                                   "root": info.get("root"),
+                                   "latest_android_version": wmandroid.android_version_for(
+                                       latest["lineage_version"]) if latest else None,
+                                   "latest_lineage_version": latest["lineage_version"] if latest else None,
+                                   "latest_build_date": build_date(latest["datetime"]) if latest else None,
+                                   "update_available": update,
+                                   "cpu_percent": cpu, "memory_bytes": memory,
                                    "available": available, "reserved_by": reserved_by,
                                    "adb_target": target, "configured_width": profile.width,
                                    "configured_height": profile.height,
@@ -939,9 +1187,28 @@ def main():
                         audio += " (muted)"
                     elif percent is not None and muted is None:
                         audio += " (mute unknown)"
-                    print(f"{profile.name}\t{active} ({substate})\t{target}\t{display}\t{audio}{slot}")
+                    android = "Android ?"
+                    if info.get("android_version"):
+                        android = f"Android {info['android_version']}"
+                        if info.get("lineage_version"):
+                            android += f" (LineageOS {info['lineage_version']}"
+                            android += f" {build_date(info['build_utc'])})" if info.get("build_utc") else ")"
+                    if update:
+                        android += f", update {build_date(latest['datetime'])}"
+                    root = info.get("root") or "root ?"
+                    load = f"cpu {cpu:g}% ram {gibibytes(memory)}" if cpu is not None else "cpu - ram -"
+                    lines.append(f"{profile.name}\t{active} ({substate})\t{target}\t{EDITION_LABELS[edition]}"
+                                 f"\t{android}\t{root}\t{load}\t{display}\t{audio}{slot}")
             if args.json:
                 print(json.dumps(states))
+                return 0
+            print("\n".join(lines))
+            newest = [f"{channel} LineageOS {build['lineage_version']} "
+                      f"(Android {wmandroid.android_version_for(build['lineage_version']) or '?'}) "
+                      f"{build_date(build['datetime'])}"
+                      for channel, build in sorted(channels.items()) if build]
+            if newest:
+                print("Latest Waydroid images: " + "; ".join(newest))
             return 0
         if args.command == "mcp":
             if args.profile is not None and not args.profile:

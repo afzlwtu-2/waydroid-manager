@@ -49,12 +49,13 @@ tears down all of the networking and interfaces itself, supervised by systemd. M
 
 ```console
 $ wmctl start phone && wmctl start tablet
-phone is ready at 192.168.233.10:5555 (720x1280)
-tablet is ready at 192.168.233.11:5555 (1280x800)
+phone is ready at 192.168.233.1:5555 (720x1280)
+tablet is ready at 192.168.233.2:5555 (1280x800)
 
 $ wmctl status
-phone    active (running)   192.168.233.10:5555   720x1280 portrait    media 40%
-tablet   active (running)   192.168.233.11:5555   1280x800 landscape   media 0% (muted)
+phone    active (running)   192.168.233.1:5555   VANILLA   Android 13 (LineageOS 20.0 2026-09-27)   Magisk 0fe46c5a-delta (26301)   cpu 1.3% ram 342 MiB   720x1280 portrait    media 40%
+tablet   active (running)   192.168.233.2:5555   GAPPS     Android 13 (LineageOS 20.0 2026-09-27)   Magisk 0fe46c5a-delta (26301)   cpu 3.5% ram 1.7 GiB   1280x800 landscape   media 0% (muted)
+Latest Waydroid images: GAPPS LineageOS 20.0 (Android 13) 2026-09-27; VANILLA LineageOS 20.0 (Android 13) 2026-09-27
 ```
 
 ## ✨ Features
@@ -191,7 +192,7 @@ $ wmctl doctor
 [ok] privileged helper via sudo rule (no password)
 [ok] Waydroid Magisk bootstrap /var/lib/waydroid/overlay/system/etc/init
 [ok] GPU render node /dev/dri/renderD128 (intel)
-[ok] phone subnet 192.168.233.0/24 is available
+[ok] phone network 192.168.232.0/23 is available
 ...
 ```
 
@@ -244,7 +245,7 @@ wmctl delete -f farm-bot                               # force-delete a non-disp
 | `wmctl ui [--browser\|--no-open]` | Open the dashboard |
 | `wmctl doctor [PROFILE]` | Check host prerequisites without starting anything |
 | `wmctl plan [PROFILE]` | Show addresses, resolutions and paths as JSON |
-| `wmctl status [PROFILE] [--json]` | Runtime state, live resolution, orientation, volume, ADB target, autostart |
+| `wmctl status [PROFILE] [--json] [--brief]` | Runtime state, image edition (`GAPPS`, `VANILLA`, or `GAPPS (Google services off)` when VANILLA images are missing; JSON `gapps` and `edition`), Android/LineageOS version and build date, Magisk version, CPU (percent of one core, sampled over 0.5 s) and RAM, live resolution, orientation, volume, ADB target, autostart. It also shows the newest Waydroid image on each channel (checked at ota.waydro.id, cached for 6 hours) and flags profiles that boot an older build. Versions are read once per boot; a stopped profile shows what its images held when a profile last ran them. `--brief` skips the CPU sample, the update check and new version queries |
 | `wmctl start\|restart PROFILE` | Boot with `--headless`/`--window`, `--width`, `--height`, `--orientation`, `--volume`, `--mute` |
 | `wmctl stop PROFILE` | Stop and keep Android data |
 | `wmctl logs PROFILE` | Show the profile's systemd journal |
@@ -296,31 +297,38 @@ dashboard (`--idle-exit SECONDS`, `0` keeps it running).
 ## 🌐 Networking
 
 `wmctl` builds the network for you. All managed profiles share one private `/24` subnet
-(`192.168.233.0/24` by default).
+(`192.168.233.0/24` by default). When the subnet's third number is odd, as in the default,
+the bridge, gateway and DNS live in the `/24` below it (`192.168.232.1`–`.3`) on a shared
+`/23` link, so profiles can use every address from `.1` to `.254`.
 
 ```mermaid
 flowchart LR
     subgraph host["Linux host"]
         direction LR
         net["wmctl network service<br/>(systemd)"]
-        br["Linux bridge<br/>192.168.233.1"]
+        br["Linux bridge<br/>192.168.232.1"]
         dns["dnsmasq<br/>static DHCP leases"]
-        slirp["slirp4netns NAT<br/>gateway .2 · DNS .3"]
+        slirp["slirp4netns NAT<br/>gateway 192.168.232.2 · DNS .3"]
         fw["nftables<br/>isolation rules"]
         net --> br & dns & slirp & fw
     end
-    A["Android profile A<br/>192.168.233.11"] --- br
-    B["Android profile B<br/>192.168.233.12"] --- br
-    C["Android profile C<br/>192.168.233.20"] --- br
+    A["Android profile A<br/>192.168.233.1"] --- br
+    B["Android profile B<br/>192.168.233.2"] --- br
+    C["Android profile C<br/>192.168.233.3"] --- br
     slirp --> internet(("Internet"))
 ```
 
 - **The bridge, DHCP and firewall start with the first profile and are removed after the last one stops.** A transient systemd service owns them, and its `ExecStopPost` cleans up even after a crash.
-- **Static, predictable IPs.** Each profile has a fixed address, so `adb connect 192.168.233.10:5555` always reaches the same profile.
+- **Static, predictable IPs.** Each profile has a fixed address, so `adb connect 192.168.233.1:5555` always reaches the same profile.
 - **Profiles reach each other directly**, and reach the internet through user-mode NAT (`slirp4netns`). Your host's firewall, routes and existing interfaces aren't changed.
-- **No conflicts.** `wmctl add` picks a free address, and `wmctl doctor` blocks a subnet that overlaps an existing host route. The stock Waydroid network (`192.168.240.0/24`) keeps working beside it.
+- **Addresses count up.** `wmctl add` gives each new profile the address after the last one it handed out (kept in `$XDG_STATE_HOME/waydroid-manager/last-address-<subnet>`), so a deleted profile's address isn't reused right away by the next one. After `.254` it takes the lowest free address.
+- **No conflicts.** `wmctl doctor` blocks a subnet that overlaps an existing host route. The stock Waydroid network (`192.168.240.0/24`) keeps working beside it.
 
-Guest addresses use `.4`–`.254`. The bridge uses `.1`, and the NAT gateway and DNS use `.2` and `.3`.
+On an odd `/24` (the default) guest addresses use `.1`–`.254`, and Android sees a `/23` netmask.
+On an even `/24` the bridge, NAT gateway and DNS take its own `.1`, `.2` and `.3` (slirp4netns
+fixes the last two), so guests use `.4`–`.254`. Profiles that were already running on the
+older `/24` bridge keep it until the last of them stops; new ones on `.4` and up join them
+meanwhile.
 
 ## ⚙️ systemd integration
 
@@ -401,7 +409,7 @@ subnet = "192.168.233.0/24"
 
 [profiles.phone]
 instance = "wmph"                # unique ID (1-6 chars): names the unit and data directory
-address = "192.168.233.10/24"    # fixed guest IP on the shared subnet (.4 to .254)
+address = "192.168.233.1/24"     # fixed guest IP on the shared subnet (.1 to .254 on an odd /24)
 width = 720
 height = 1280                    # 0 = desktop work-area height
 headless = true
@@ -409,7 +417,7 @@ testing = true                   # let MCP agents claim this profile
 
 [profiles.work]
 instance = "wmwork"
-address = "192.168.233.20/24"
+address = "192.168.233.2/24"
 width = 1280
 height = 800
 headless = false                 # open a Wayland window
@@ -427,9 +435,9 @@ can manage Android test devices on their own:
 
 | Tool | Description |
 | --- | --- |
-| `waydroid_profiles` | List profiles, availability, reservations and disposable status |
-| `waydroid_add_profile` / `waydroid_delete_profile` / `waydroid_rename_profile` | Create and remove `<agent>-*` disposable test profiles |
-| `waydroid_claim` / `waydroid_release` | Reserve up to 5 profiles in parallel; returns an explicit ADB serial |
+| `waydroid_profiles` | List profiles, availability, reservations, disposable status and image edition (`gapps`, `edition`) |
+| `waydroid_add_profile` / `waydroid_delete_profile` / `waydroid_rename_profile` | Create and remove `<agent>-*` disposable test profiles (`name` is accepted as an alias of `profile`) |
+| `waydroid_claim` / `waydroid_release` | Reserve up to 5 profiles in parallel; returns an explicit ADB serial and the image edition. A boot that stalls is retried once, and a named profile that can't be claimed gets the reason |
 | `waydroid_profile_action` | `start`, `stop` or `restart`, optionally headless or at a set size |
 | `android_shell` | Run shell commands such as `input` or `am` |
 | `android_screenshot` | Capture a PNG screenshot |

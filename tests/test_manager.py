@@ -1,7 +1,7 @@
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
 import io
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 import json
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 import time
 import tomllib
 import unittest
@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = Path(__file__).resolve().with_name("profiles.fixture.toml")
 # Commands without --config read the fixture, never the live profiles.toml.
 os.environ["WMCTL_CONFIG"] = str(FIXTURE)
+# Nor do they touch the user's state (allocated addresses, idle timers, ADB keys).
+os.environ["XDG_STATE_HOME"] = mkdtemp(prefix="wmctl-test-state-")
+os.environ["WMCTL_NO_UPDATE_CHECK"] = "1"
 
 
 def run(*args, env=None):
@@ -47,7 +50,10 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(first["android_data_dir"],
                          f"/var/lib/waydroid-manager/{os.getuid()}/wma/data")
         self.assertEqual(first["adb_target"], "192.168.233.11:5555")
-        self.assertEqual(first["gateway"], "192.168.233.2")
+        # 192.168.233.0/24 is odd: its link is the /23 and the gateway is in 192.168.232.0/24.
+        self.assertEqual(first["link"], "192.168.232.0/23")
+        self.assertEqual(first["host_address"], "192.168.232.1")
+        self.assertEqual(first["gateway"], "192.168.232.2")
         self.assertEqual(first["configured_height"], 0)
         self.assertEqual(first["android_display"]["persist.waydroid.height"], 1048)
         self.assertTrue(first["headless"])
@@ -84,7 +90,11 @@ class ProfileTests(unittest.TestCase):
             self.assertTrue(config.read_text().startswith(fixture))
             plan = run(ROOT / "wmctl", "--config", config, "plan", "batch")
             added, = json.loads(plan.stdout)
-            self.assertEqual(added["adb_target"], "192.168.232.10:5555")
+            # 192.168.231.0/24 is routed, so its 192.168.230.0/23 link is taken.
+            self.assertEqual(added["adb_target"], "192.168.233.1:5555")
+            self.assertEqual(added["link"], "192.168.232.0/23")
+            self.assertEqual(added["host_address"], "192.168.232.1")
+            self.assertEqual(added["gateway"], "192.168.232.2")
             self.assertTrue(added["headless"])
             self.assertTrue(added["testing"])
 
@@ -154,7 +164,9 @@ class ProfileTests(unittest.TestCase):
             ("192.168.233.12", "192.168.233.11", "duplicate address"),
             ("192.168.233.12", "192.168.240.20", "overlaps"),
             ("192.168.233.12", "192.168.232.20", "must be on 192.168.233.0/24"),
-            ("192.168.233.12", "192.168.233.3", "between .4 and .254"),
+            ("192.168.233.12", "192.168.233.0", "between .1 and .254"),
+            ("192.168.233.12", "192.168.233.255", "between .1 and .254"),
+            ("192.168.233.12", "192.168.241.20", "overlaps the stock"),
             ('"wmb"', '"wma"', "duplicate"),
             ("profiles.agent-2", "profiles.default", "reserved"),
             ("height = 1080", "height = true", "must be integers"),
@@ -170,33 +182,89 @@ class ProfileTests(unittest.TestCase):
 
 
 class NetworkTests(unittest.TestCase):
+    def join_patches(self, directory, status=lambda network: ("active", "running", None)):
+        self.enterContext(patch.object(wmruntime.Network, "runtime", new_callable=PropertyMock,
+                                       return_value=Path(directory)))
+        self.enterContext(patch("wmruntime.network_lock", side_effect=nullcontext))
+        self.enterContext(patch("wmruntime.overlapping_routes", return_value=[]))
+        self.enterContext(patch("wmruntime.systemd_status", side_effect=status))
+        self.enterContext(patch("wmruntime.network_ifindex", return_value="4"))
+        return self.enterContext(patch("wmruntime.run"))
+
     def test_duplicate_ip_and_partial_stop_leave_the_other_member_in_place(self):
         uid = os.getuid()
         first = wmruntime.Instance("wma", uid)
         second = wmruntime.Instance("wmb", uid)
-        network = wmruntime.Network(IPv4Network("192.168.233.0/24"), uid)
-        ip = IPv4Address("192.168.233.11")
-        with TemporaryDirectory() as directory, \
-                patch.object(wmruntime.Network, "runtime", new_callable=PropertyMock,
-                             return_value=Path(directory)), \
-                patch("wmruntime.network_lock", side_effect=nullcontext), \
-                patch("wmruntime.overlapping_routes", return_value=[]), \
-                patch("wmruntime.systemd_status", return_value=("active", "running", None)), \
-                patch("wmruntime.network_ifindex", return_value="4"), \
-                patch("wmruntime.run") as run_command:
+        network = wmruntime.Network(IPv4Network("192.168.232.0/23"), uid)
+        address = IPv4Interface("192.168.233.11/24")
+        with TemporaryDirectory() as directory:
+            run_command = self.join_patches(directory, status=lambda candidate: (
+                ("active", "running", None) if candidate == network else ("inactive", "dead", None)))
             network.members.mkdir()
-            wmruntime.join_network(first, network, ip)
+            self.assertEqual(wmruntime.join_network(first, address), (network, "4"))
             with self.assertRaisesRegex(ValueError, "already in use by instance wma"):
-                wmruntime.join_network(second, network, ip)
+                wmruntime.join_network(second, address)
             wmruntime.leave_network(second, network)
             run_command.assert_not_called()
-            self.assertEqual((network.members / first.name).read_text(), str(ip))
+            self.assertEqual((network.members / first.name).read_text(), str(address.ip))
 
-            wmruntime.join_network(second, network, ip + 1)
+            wmruntime.join_network(second, IPv4Interface("192.168.233.12/24"))
             wmruntime.leave_network(first, network)
             run_command.assert_not_called()
             wmruntime.leave_network(second, network)
             run_command.assert_called_once_with("systemctl", "stop", network.unit, timeout=20)
+
+    def test_odd_subnet_uses_a_slash_23_link_and_even_subnet_keeps_its_own(self):
+        uid = 1000
+        odd = wmruntime.Network.for_profiles(IPv4Network("192.168.233.0/24"), uid)
+        self.assertEqual(odd.subnet, IPv4Network("192.168.232.0/23"))
+        self.assertEqual((str(odd.host), str(odd.gateway), str(odd.dns)),
+                         ("192.168.232.1", "192.168.232.2", "192.168.232.3"))
+        self.assertEqual(odd.unit_base, "wmctl-network-1000-192.168.232.0-23")
+        even = wmruntime.Network.for_profiles(IPv4Network("192.168.232.0/24"), uid)
+        self.assertEqual(even.subnet, IPv4Network("192.168.232.0/24"))
+        self.assertEqual(even.unit_base, "wmctl-network-1000-192.168.232.0")
+        self.assertNotEqual(odd.bridge, even.bridge)
+        self.assertIsNone(wmruntime.guest_address_error(IPv4Interface("192.168.233.1/24")))
+        self.assertIsNone(wmruntime.guest_address_error(IPv4Interface("192.168.233.254/24")))
+        self.assertIn(".4", wmruntime.guest_address_error(IPv4Interface("192.168.232.3/24")))
+
+    def test_profiles_join_the_previous_slash_24_bridge_until_it_stops(self):
+        uid = os.getuid()
+        previous = wmruntime.Network(IPv4Network("192.168.233.0/24"), uid)
+        current = wmruntime.Network(IPv4Network("192.168.232.0/23"), uid)
+        with TemporaryDirectory() as directory:
+            self.join_patches(directory, status=lambda network: (
+                ("active", "running", None) if network == previous else ("inactive", "dead", None)))
+            previous.members.mkdir()
+            (previous.members / "wmold").write_text("192.168.233.4")
+            self.assertEqual(wmruntime.join_network(wmruntime.Instance("wma", uid),
+                                                    IPv4Interface("192.168.233.5/24")), (previous, "4"))
+            with self.assertRaisesRegex(ValueError, r"192.168.233.1 needs the 192.168.232.0/23 network.*wma, wmold"):
+                wmruntime.join_network(wmruntime.Instance("wmb", uid), IPv4Interface("192.168.233.1/24"))
+        with TemporaryDirectory() as directory:
+            self.join_patches(directory, status=lambda network: ("inactive", "dead", None))
+            current.members.mkdir()
+            self.assertEqual(wmruntime.join_network(wmruntime.Instance("wmb", uid),
+                                                    IPv4Interface("192.168.233.1/24")), (current, "4"))
+
+    def test_new_addresses_count_up_from_the_last_one_and_wrap_to_the_lowest_free(self):
+        cli = runpy.run_path(str(ROOT / "wmctl"))
+        subnet = IPv4Network("192.168.233.0/24")
+        profile = lambda name, ip: cli["Profile"](name, name, IPv4Interface(f"192.168.233.{ip}/24"), 1, 1)
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {"XDG_STATE_HOME": temporary}):
+            rok = {"rok": profile("rok", 1)}
+            self.assertEqual(cli["allocate_address"](subnet, rok), "192.168.233.2/24")
+            cli["remember_address"](IPv4Interface("192.168.233.7/24"))
+            # .2 to .7 were deleted, but the count continues after .7.
+            self.assertEqual(cli["allocate_address"](subnet, rok), "192.168.233.8/24")
+            self.assertEqual(cli["allocate_address"](subnet, rok | {"x": profile("x", 20)}),
+                             "192.168.233.21/24")
+            cli["remember_address"](IPv4Interface("192.168.233.254/24"))
+            self.assertEqual(cli["allocate_address"](subnet, rok | {"x": profile("x", 2)}),
+                             "192.168.233.3/24")
+            self.assertEqual(cli["allocate_address"](IPv4Network("192.168.232.0/24"), {}),
+                             "192.168.232.4/24")
 
 
 class DisposableTests(unittest.TestCase):
@@ -320,8 +388,9 @@ class DisposableTests(unittest.TestCase):
         _, after = self.cli["load_profiles"](self.config)
         self.assertNotIn("legacy-box", after)
 
+        # The freed address is not handed out again at once: addresses count up.
         replacement = self.add_disposable()
-        self.assertEqual(str(replacement.address), freed_address)
+        self.assertEqual(replacement.address.ip, IPv4Interface(freed_address).ip + 1)
 
     def test_force_delete_rejects_testing_only_active_leases_and_active_runtimes(self):
         _, profiles = self.cli["load_profiles"](self.config)
@@ -432,6 +501,23 @@ class RootTests(unittest.TestCase):
         guest.assert_any_call("pm", "install", "-r", "--user", "0",
                               "/system/etc/init/magisk/magisk.apk", timeout=30)
         self.assertEqual(guest.call_args_list[3], guest.call_args_list[-1])
+
+    def test_recheck_and_reinstall_when_the_stub_comes_back(self):
+        stub = "io.github.huskydg.magisk/x.COMPONENT_PLACEHOLDER_2"
+        guest = Mock(side_effect=("", "0", "0fe46c5a-delta", stub, "Success", stub, stub,
+                                  self.activity))
+        with patch("wmandroid.time.sleep"):
+            wmandroid.configure_root(guest)
+        self.assertEqual(guest.call_count, 8)
+
+    def test_report_what_the_launcher_resolves_to_when_the_app_never_appears(self):
+        stub = "io.github.huskydg.magisk/x.COMPONENT_PLACEHOLDER_2"
+        responses = iter(("", "0", "0fe46c5a-delta"))
+        guest = Mock(side_effect=lambda *args, **_: next(responses, "Success" if args[0] == "pm" else stub))
+        clock = iter(range(0, 1000, 5))
+        with patch("wmandroid.time.sleep"), patch("wmandroid.time.monotonic", side_effect=lambda: next(clock)):
+            with self.assertRaisesRegex(RuntimeError, "pm install: Success; launcher resolves to .*PLACEHOLDER"):
+                wmandroid.configure_root(guest)
 
     def test_keep_the_installed_full_magisk_app(self):
         guest = Mock(side_effect=("", "0", "0fe46c5a-delta", self.activity))
@@ -544,12 +630,124 @@ class StatusTests(unittest.TestCase):
                             self.assertEqual(row["rotation"], 90 if state == "live" else None)
                             self.assertEqual(row["volume_percent"], 33 if state == "live" else None)
                             self.assertEqual(row["muted"], True if state == "live" else None)
+                            # Fixture entries without a gapps key keep GAPPS.
+                            self.assertEqual((row["gapps"], row["edition"]), (True, "gapps"))
                         else:
+                            self.assertIn("\tGAPPS\t", output.getvalue())
                             self.assertIn("1048x480 landscape\tmedia 33% (muted)" if state == "live"
                                           else "media unavailable", output.getvalue())
                         if state == "stopped":
                             display.assert_not_called()
                             volume.assert_not_called()
+
+
+    def test_edition_reports_booted_images_then_configured_ones(self):
+        cli = runpy.run_path(str(ROOT / "wmctl"))
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            vanilla, runtime_dir = root / "vanilla", root / "run"
+            vanilla.mkdir()
+            runtime_dir.mkdir()
+            config = root / "profiles.toml"
+            config.write_text(f'[images]\ndirectory = "/var/lib/waydroid/images"\n'
+                              f'vanilla_directory = "{vanilla}"\n')
+            make = lambda gapps: cli["Profile"]("p", "wmp", IPv4Interface("192.168.233.5/24"), 1, 1,
+                                                gapps=gapps)
+            edition = cli["image_edition"]
+            with patch.object(wmruntime.Instance, "runtime", new_callable=PropertyMock,
+                              return_value=runtime_dir):
+                self.assertEqual(edition(config, make(True), "inactive"), "gapps")
+                self.assertEqual(edition(config, make(False), "inactive"), "gapps-no-services")
+                for name in wmruntime.IMAGE_FILES:
+                    (vanilla / name).write_text("")
+                self.assertEqual(edition(config, make(False), "inactive"), "vanilla")
+                # A running profile reports what it booted, even if the config changed since.
+                (runtime_dir / "images").write_text("/var/lib/waydroid/images\n")
+                self.assertEqual(edition(config, make(False), "active"), "gapps-no-services")
+                (runtime_dir / "images").write_text(f"{vanilla}\n")
+                self.assertEqual(edition(config, make(True), "active"), "vanilla")
+                self.assertEqual(cli["EDITION_LABELS"]["gapps-no-services"], "GAPPS (Google services off)")
+
+
+    def test_android_info_reads_versions_and_magisk(self):
+        props = ("[ro.build.version.release]: [13]\n[ro.lineage.build.version]: [20.0]\n"
+                 "[ro.build.date.utc]: [1790539062]\n[ro.product.model]: [WayDroid x86_64 Device]")
+        guest = Mock(side_effect=(props, "0fe46c5a-delta:MAGISK:R\n28102"))
+        self.assertEqual(wmandroid.android_info(guest),
+                         {"android_version": "13", "lineage_version": "20.0", "build_utc": 1790539062,
+                          "root": "Magisk 0fe46c5a-delta (28102)"})
+        guest = Mock(side_effect=(props, subprocess.CalledProcessError(127, "magisk")))
+        self.assertIsNone(wmandroid.android_info(guest)["root"])
+        self.assertEqual(wmandroid.android_version_for("20.0"), "13")
+        self.assertEqual(wmandroid.android_version_for("21.0"), "14")
+        self.assertIsNone(wmandroid.android_version_for(None))
+
+    def test_latest_waydroid_is_cached_and_a_failed_check_waits(self):
+        cli = runpy.run_path(str(ROOT / "wmctl"))
+        feed = {"response": [{"datetime": 1775215493, "version": "20.0", "filename": "old.zip"},
+                             {"datetime": 1790539062, "version": "20.0", "filename": "new.zip"}]}
+        response = Mock()
+        response.__enter__ = Mock(return_value=io.BytesIO(json.dumps(feed).encode()))
+        response.__exit__ = Mock(return_value=False)
+        with TemporaryDirectory() as temporary, \
+                patch.dict(os.environ, {"XDG_STATE_HOME": temporary, "WMCTL_NO_UPDATE_CHECK": "0"}), \
+                patch("platform.machine", return_value="x86_64"), \
+                patch("urllib.request.urlopen", return_value=response) as urlopen:
+            latest = cli["latest_waydroid"]("VANILLA")
+            self.assertEqual((latest["datetime"], latest["filename"]), (1790539062, "new.zip"))
+            self.assertIn("/waydroid_x86_64/VANILLA.json", urlopen.call_args.args[0].full_url)
+            cli["latest_waydroid"]("VANILLA")
+            self.assertEqual(urlopen.call_count, 1)
+            urlopen.side_effect = OSError("offline")
+            self.assertIsNone(cli["latest_waydroid"]("GAPPS"))
+            self.assertIsNone(cli["latest_waydroid"]("GAPPS"))
+            self.assertEqual(urlopen.call_count, 2)
+
+    def test_status_shows_versions_update_and_usage(self):
+        cli = runpy.run_path(str(ROOT / "wmctl"))
+        info = {"android_version": "13", "lineage_version": "20.0", "build_utc": 1775215493,
+                "root": "Magisk 0fe46c5a-delta (28102)"}
+        latest = {"datetime": 1790539062, "lineage_version": "20.0", "filename": "x.zip"}
+        cli["main"].__globals__.update(
+            unit_details=lambda units: {unit: {"ControlGroup": "/system.slice/x", "InvocationID": "abc"}
+                                        for unit in units},
+            sample_usage=lambda groups: {name: (12.5, 3 * 2**30) for name in groups},
+            android_details=lambda *args, **kwargs: info,
+            latest_waydroid=lambda channel, refresh=True: latest)
+        for as_json in (False, True):
+            with self.subTest(json=as_json), \
+                    patch.object(sys, "argv", ["wmctl", "status", "agent-2"] + (["--json"] if as_json else [])), \
+                    patch("os.getuid", return_value=1000), \
+                    patch("wmruntime.systemd_status", return_value=("active", "running", "")), \
+                    patch("wmruntime.display_size", return_value=(1920, 1080)), \
+                    patch("wmandroid.display_state", side_effect=RuntimeError("booting")), \
+                    patch("wmandroid.media_volume", side_effect=RuntimeError("booting")), \
+                    patch("wmandroid.media_muted", side_effect=RuntimeError("booting")), \
+                    redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(cli["main"](), 0)
+                if as_json:
+                    row, = json.loads(output.getvalue())
+                    self.assertEqual(
+                        {key: row[key] for key in ("android_version", "lineage_version", "build_date", "root",
+                                                   "latest_android_version", "latest_build_date",
+                                                   "update_available", "cpu_percent", "memory_bytes")},
+                        {"android_version": "13", "lineage_version": "20.0", "build_date": "2026-04-03",
+                         "root": "Magisk 0fe46c5a-delta (28102)", "latest_android_version": "13",
+                         "latest_build_date": "2026-09-27", "update_available": True,
+                         "cpu_percent": 12.5, "memory_bytes": 3 * 2**30})
+                else:
+                    text = output.getvalue()
+                    self.assertIn("\tAndroid 13 (LineageOS 20.0 2026-04-03), update 2026-09-27"
+                                  "\tMagisk 0fe46c5a-delta (28102)\tcpu 12.5% ram 3.0 GiB\t", text)
+                    self.assertIn("Latest Waydroid images: GAPPS LineageOS 20.0 (Android 13) 2026-09-27", text)
+
+    def test_usage_sample_reports_cpu_of_one_core_and_memory(self):
+        cli = runpy.run_path(str(ROOT / "wmctl"))
+        counters = iter(((1_000_000, 100), (1_250_000, 200)))
+        clock = iter((10.0, 10.5))
+        cli["sample_usage"].__globals__["cgroup_counters"] = lambda group: next(counters)
+        with patch("time.sleep"), patch("time.monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(cli["sample_usage"]({"p": "/g"}), {"p": (50.0, 200)})
 
 
 class AudioTests(unittest.TestCase):
@@ -661,14 +859,15 @@ class McpTests(unittest.TestCase):
         self.wm_mcp = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.wm_mcp)
 
-    def make_fake_wmctl(self, profiles, *, start_gate=None, fail_start=()):
+    def make_fake_wmctl(self, profiles, *, start_gate=None, fail_start=(), stall_start=None):
         calls = []
 
         async def fake_run_process(command, **_kwargs):
             subcommand = command[3]
             calls.append(tuple(command[3:]))
             if subcommand == "status":
-                selected = [command[5]] if len(command) > 5 else list(profiles)
+                names = [arg for arg in command[4:] if not arg.startswith("--")]
+                selected = names or list(profiles)
                 payload = []
                 for name in selected:
                     row = dict(profiles[name])
@@ -686,6 +885,10 @@ class McpTests(unittest.TestCase):
                     await start_gate["event"].wait()
                 if name in fail_start:
                     return subprocess.CompletedProcess(command, 1, b"", f"{name} boot failed".encode())
+                if stall_start and stall_start.get(name):
+                    stall_start[name] -= 1
+                    message = f"Job for wmctl-1000-{name}.service failed. Android did not boot"
+                    return subprocess.CompletedProcess(command, 2, b"", message.encode())
                 profiles[name]["state"] = "active"
                 return subprocess.CompletedProcess(command, 0, f"{name} is ready".encode(), b"")
             if subcommand == "stop":
@@ -705,6 +908,7 @@ class McpTests(unittest.TestCase):
                     "width": 1280,
                     "height": 720,
                     "headless": True,
+                    "edition": "vanilla",
                 }
                 return subprocess.CompletedProcess(command, 0, f"{name} added".encode(), b"")
             if subcommand == "rename":
@@ -741,6 +945,7 @@ class McpTests(unittest.TestCase):
                 "width": 1280,
                 "height": 720,
                 "headless": True,
+                "edition": "vanilla",
             }
             for index, name in enumerate(names, start=1)
         }
@@ -844,6 +1049,36 @@ class McpTests(unittest.TestCase):
             self.assertEqual(profiles["p2"]["state"], "inactive")
             self.assertIsNone(wmlease.owner("inst1"))
             self.assertIsNone(wmlease.owner("inst2"))
+
+        with patch.object(self.wm_mcp.anyio, "run_process", side_effect=fake_run):
+            anyio.run(scenario)
+
+    def test_claim_retries_a_stalled_boot_once_and_explains_unavailable_profiles(self):
+        import anyio
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        profiles = self.sample_profiles(["agy-a", "agy-b", "agy-c"], disposable=("agy-a", "agy-b"))
+        stalls = {"agy-a": 1, "agy-b": 2}
+        fake_run, calls = self.make_fake_wmctl(profiles, stall_start=stalls)
+        server = self.wm_mcp.server_for(self.config, None, "agy")
+
+        async def scenario():
+            claimed = await server.call_tool("waydroid_claim", {"profile": "agy-a"})
+            self.assertEqual(claimed.structured_content["edition"], "vanilla")
+            self.assertEqual([call[:2] for call in calls].count(("start", "agy-a")), 2)
+            with self.assertRaisesRegex(ToolError, "failed to boot twice"):
+                await server.call_tool("waydroid_claim", {"profile": "agy-b"})
+            self.assertEqual(profiles["agy-b"]["state"], "inactive")
+            self.assertIsNone(wmlease.owner("inst2"))
+            with self.assertRaisesRegex(ToolError, "agy-x does not exist"):
+                await server.call_tool("waydroid_claim", {"profile": "agy-x"})
+            profiles["agy-c"]["state"] = "active"
+            with self.assertRaisesRegex(ToolError, "agy-c is active outside this client"):
+                await server.call_tool("waydroid_claim", {"profile": "agy-c"})
+            added = await server.call_tool("waydroid_add_profile", {"name": "agy-new"})
+            self.assertIn("agy-new added", str(added))
+            with self.assertRaisesRegex(ToolError, "once"):
+                await server.call_tool("waydroid_add_profile", {"profile": "agy-1", "name": "agy-2"})
 
         with patch.object(self.wm_mcp.anyio, "run_process", side_effect=fake_run):
             anyio.run(scenario)
@@ -1109,7 +1344,8 @@ class HelperTests(unittest.TestCase):
             result = wmruntime.validate_start_request(1000, self.request())
             self.assertEqual(str(result["address"]), "192.168.233.11/24")
             for changes in ({"instance": "../x"}, {"address": "8.8.8.0/24"},
-                            {"address": "192.168.233.1/24"}, {"address": "10.0.0.5/16"},
+                            {"address": "192.168.233.0/24"}, {"address": "192.168.232.3/24"},
+                            {"address": "10.0.0.5/16"},
                             {"width": 0}, {"height": "720"}, {"media_percent": 101},
                             {"disposable": True}, {"compositor": "relative/gamescope"},
                             {"compositor": "", "display": ""}, {"adb_vendor_keys": "a\nb"},
@@ -1130,6 +1366,17 @@ class HelperTests(unittest.TestCase):
             images.mkdir()
             with self.assertRaises(ValueError):
                 wmruntime.require_images(images)
+
+    def test_failed_start_reports_the_service_error_from_the_journal(self):
+        instance = wmruntime.Instance("wd6a7d", 1000, disposable=True)
+        journal = ("lxc-start wd6a7d INFO\nwmctl: Android did not boot with 192.168.233.4/23 within 130 seconds\n"
+                   "wmctl-1000-wd6a7d.service: Failed with result 'exit-code'.")
+        with patch("wmruntime.output", return_value=journal) as output:
+            self.assertEqual(wmruntime.failure_reason(instance, 1765412878.5),
+                             "Android did not boot with 192.168.233.4/23 within 130 seconds")
+        self.assertIn("--since=@1765412878", output.call_args.args)
+        with patch("wmruntime.output", return_value="no errors"):
+            self.assertIsNone(wmruntime.failure_reason(instance, 0))
 
     def test_helper_requires_root_and_takes_the_caller_from_sudo_or_pkexec(self):
         with patch("os.geteuid", return_value=1000), self.assertRaises(ValueError):
