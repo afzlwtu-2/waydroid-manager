@@ -1,3 +1,4 @@
+import atexit
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
 import io
@@ -29,6 +30,7 @@ FIXTURE = Path(__file__).resolve().with_name("profiles.fixture.toml")
 os.environ["WMCTL_CONFIG"] = str(FIXTURE)
 # Nor do they touch the user's state (allocated addresses, idle timers, ADB keys).
 os.environ["XDG_STATE_HOME"] = mkdtemp(prefix="wmctl-test-state-")
+atexit.register(shutil.rmtree, os.environ["XDG_STATE_HOME"], ignore_errors=True)
 os.environ["WMCTL_NO_UPDATE_CHECK"] = "1"
 
 

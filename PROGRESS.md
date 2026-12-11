@@ -4,6 +4,34 @@ For agent-run maintenance, use headless Waydroid startup, including any
 required ROK restart. Open or attach a desktop window only on explicit
 request. Native windows disrupt the user's tiled COSMIC workspaces.
 
+2026-12-11T00:57Z (claude). **rok at 192.168.233.1, counting addresses, richer status,
+claim fixes** (`93fc9a4`, merged to main, not pushed). An odd /24 now has a /23 link: the
+bridge, slirp gateway and DNS sit at 192.168.232.1-.3 (slirp4netns fixes gateway .2 and DNS
+.3), so profiles use 192.168.233.1-.254 (`wmruntime.link_network`, `Network.for_profiles`,
+network unit `wmctl-network-1000-192.168.232.0-23`). New addresses count up from the last one
+handed out (`$XDG_STATE_HOME/waydroid-manager/last-address-<subnet>`). Live `profiles.toml`:
+`rok` is now `192.168.233.1/24`. **Transition:** the old 192.168.233.0/24 bridge was still
+running four other sessions' disposables (.4-.7). New profiles at .4 and up join that bridge
+until its last member stops; `rok` (.1) refuses to start until then, and the error names
+the members. `status` (CLI and MCP) adds the GAPPS/VANILLA edition, the Android, LineageOS
+and Magisk versions (read once per boot, cached in `state/android-info/`), the newest Waydroid
+OTA image (6 h cache) with `update_available`, and CPU and RAM per instance. `--brief`
+skips the slow parts and MCP bookkeeping uses it. Claim failures, from transcripts since
+2026-12-01: (1) the "full Magisk app did not become available" race on first boot, now
+retried and reinstalled for 45 s; (2) Android stalls before networking (e.g. wd6a7d
+2026-12-11T00:27Z: no DHCP in 130 s, 11 s CPU; the retry booted). That stall now logs boot
+diagnostics, the helper reports the journal reason, and the MCP retries a failed unit once;
+(3) agents passing `name` to `waydroid_add_profile` (now an alias), and vague "No requested
+test profile" errors (now specific). Checks: 59 tests pass (`uv run --with 'mcp>=2.3,<3'
+python -m unittest tests.test_manager`). Live check on a temporary config at
+192.168.235.0/24 (worktree code): two VANILLA profiles booted at .1 and .2 in 22 s, Android saw
+/23, pinged the gateway, each other, 1.1.1.1 and a DNS name. After both were deleted, the next
+add got .3. Host addresses, routes, nft tables and units matched the snapshot taken before.
+Read-only `status` on the live config showed versions and CPU/RAM for four running instances.
+Not yet verified: `rok` booting at .1 on the /23 (blocked until the old bridge empties).
+Pending outside this repo: `~/@Projects/mine/reverse-eng/rok/scripts/run_panel_client.py:129`
+allowlists `192.168.233.10:5555` for rok; it needs `192.168.233.1:5555`.
+
 2026-12-10T06:01Z (claude, from the rok session). **VANILLA by default.** Profiles
 carry `gapps` (missing = true, so `rok` and older entries keep GAPPS); `wmctl add`
 and the MCP add tool write `gapps = false` unless `--gapps` / `gapps=true`, and
