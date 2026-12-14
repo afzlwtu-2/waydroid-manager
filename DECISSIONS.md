@@ -29,3 +29,7 @@
   `wmctl start` or in the MCP claim. Mode was unattended. I chose the MCP claim, once, and only
   when the systemd unit failed ("Job for ..."). Agents already recovered this way by hand,
   and CLI users still see the first failure with its journal reason.
+- 2026-12-14T16:09:07Z. Which tag should be used for the first GitHub release of
+  `afzlwtu-2/waydroid-manager`? Options were `v0.1.0` (recommended), `v1.0.0`, or `v2026.12.14`.
+  After 2 minutes without a reply in attended mode, Covey chose the recommended default `v0.1.0`
+  as the first semantic version tag for the repository.

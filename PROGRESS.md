@@ -4,6 +4,11 @@ For agent-run maintenance, use headless Waydroid startup, including any
 required ROK restart. Open or attach a desktop window only on explicit
 request. Native windows disrupt the user's tiled COSMIC workspaces.
 
+2026-12-14T16:09:07Z (agy). Pushed `main` (`9247d37..8af3194`) to
+`https://github.com/afzlwtu-2/waydroid-manager`, tagged `v0.1.0` on `8af3194`, and published
+GitHub release `https://github.com/afzlwtu-2/waydroid-manager/releases/tag/v0.1.0`. Logged
+the `v0.1.0` tag selection (chosen after 2m timeout) in `DECISSIONS.md`.
+
 2026-12-14T16:02:43Z (agy). Switched `wmctl` IP allocation from counting up to reusing the
 lowest free guest address on the subnet (`.1`–`.254` on an odd `/24`, `.4`–`.254` on an even
 `/24`), removing `last_address`/`remember_address` and the stale
@@ -320,7 +325,5 @@ remain outside the commits.
 
 ## Next step
 
-Push `89ecee8`, `b9211af` and `93aae86` to origin/main once the user authorizes
-it (the public installer pulls from main). Optionally choose a LICENSE for the
-public repo. Reload long-lived MCP server processes (`wm-mcp.py`) to pick up
-the agent-prefix enforcement and disposable auto-cleanup.
+Optionally choose a LICENSE for the public repo. Reload long-lived MCP server
+processes (`wm-mcp.py`) if any older ones are still running.
