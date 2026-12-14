@@ -322,7 +322,7 @@ flowchart LR
 - **The bridge, DHCP and firewall start with the first profile and are removed after the last one stops.** A transient systemd service owns them, and its `ExecStopPost` cleans up even after a crash.
 - **Static, predictable IPs.** Each profile has a fixed address, so `adb connect 192.168.233.1:5555` always reaches the same profile.
 - **Profiles reach each other directly**, and reach the internet through user-mode NAT (`slirp4netns`). Your host's firewall, routes and existing interfaces aren't changed.
-- **Addresses count up.** `wmctl add` gives each new profile the address after the last one it handed out (kept in `$XDG_STATE_HOME/waydroid-manager/last-address-<subnet>`), so a deleted profile's address isn't reused right away by the next one. After `.254` it takes the lowest free address.
+- **Freed addresses are reused.** `wmctl add` assigns the lowest unused guest address on the subnet (starting at `.1` on an odd `/24` or `.4` on an even one), so deleting a profile returns its address to the pool for the next profile.
 - **No conflicts.** `wmctl doctor` blocks a subnet that overlaps an existing host route. The stock Waydroid network (`192.168.240.0/24`) keeps working beside it.
 
 On an odd `/24` (the default) guest addresses use `.1`–`.254`, and Android sees a `/23` netmask.

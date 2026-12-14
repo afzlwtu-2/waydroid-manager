@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import fcntl
 from functools import partial
 import hashlib
-from ipaddress import IPv4Address, IPv4Interface, IPv4Network, ip_interface
+from ipaddress import IPv4Interface, IPv4Network, ip_interface
 import json
 import os
 from pathlib import Path
@@ -197,45 +197,20 @@ def staged_config(config, text):
             draft.unlink(missing_ok=True)
 
 
-def last_address_path(subnet):
-    return runtime.state_dir() / f"last-address-{subnet.network_address}"
-
-
-def last_address(subnet):
-    try:
-        ip = IPv4Address(last_address_path(subnet).read_text().strip())
-    except (OSError, ValueError):
-        return None
-    return ip if ip in subnet else None
-
-
-def remember_address(address):
-    path = last_address_path(address.network)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".last-address-", delete=False) as handle:
-        handle.write(f"{address.ip}\n")
-    os.replace(handle.name, path)
-
-
 def allocate_address(subnet, profiles):
-    """Give a new profile the address after the last one handed out on its subnet.
+    """Give a new profile the lowest free guest address on its subnet.
 
-    Addresses count up from the first guest address (.1 on an odd /24, .4 on an even
-    one) past the highest address in use, so a deleted profile's address is not reused
-    at once. After .254 the count starts again at the lowest free address.
+    Guest addresses start at .1 on an odd /24 and .4 on an even one, up to .254,
+    reusing addresses freed by deleted profiles.
     """
     taken_subnets = {profile.address.network for profile in profiles.values()}
     if subnet is None and len(taken_subnets) == 1:
         subnet, = taken_subnets
     if subnet is not None:
         taken = {profile.address.ip for profile in profiles.values()}
-        base = int(subnet.network_address)
-        first = runtime.first_guest_host(subnet)
-        used = [int(ip) - base for ip in taken | {last_address(subnet)} if ip is not None and ip in subnet]
-        start = max([first - 1, *used]) + 1
-        for host in [*range(start, 255), *range(first, start)]:
+        for host in range(runtime.first_guest_host(subnet), 255):
             ip = subnet.network_address + host
-            if host >= first and ip not in taken:
+            if ip not in taken:
                 return f"{ip}/{subnet.prefixlen}"
         raise ValueError(f"no available guest address on {subnet}")
 
@@ -297,7 +272,6 @@ def new_profile(config, args, import_stock=False):
                 runtime.import_stock(profile.backend, images)
             os.replace(draft, config)
             os.fsync(guard)
-            remember_address(profile.address)
             if profile.disposable:
                 runtime.record_disposable_activity(profile.backend)
             return profile

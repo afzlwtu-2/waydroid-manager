@@ -23,6 +23,8 @@
   was unattended. I chose counting up from the last address handed out, wrapping to the
   lowest free after .254. A just-deleted profile's address then isn't handed to the next
   one, so stale ADB connections in other sessions can't reach a different device.
+  (Superseded 2026-12-14T16:02:43Z by owner request: reuse freed IPs instead of incrementing
+  up toward .99.)
 - 2026-12-11T00:50Z. How should a failed boot be retried? Options were retrying inside
   `wmctl start` or in the MCP claim. Mode was unattended. I chose the MCP claim, once, and only
   when the systemd unit failed ("Job for ..."). Agents already recovered this way by hand,

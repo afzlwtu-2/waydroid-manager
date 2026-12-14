@@ -250,23 +250,27 @@ class NetworkTests(unittest.TestCase):
             self.assertEqual(wmruntime.join_network(wmruntime.Instance("wmb", uid),
                                                     IPv4Interface("192.168.233.1/24")), (current, "4"))
 
-    def test_new_addresses_count_up_from_the_last_one_and_wrap_to_the_lowest_free(self):
+    def test_new_addresses_reuse_lowest_free_guest_address(self):
         cli = runpy.run_path(str(ROOT / "wmctl"))
         subnet = IPv4Network("192.168.233.0/24")
         profile = lambda name, ip: cli["Profile"](name, name, IPv4Interface(f"192.168.233.{ip}/24"), 1, 1)
         with TemporaryDirectory() as temporary, patch.dict(os.environ, {"XDG_STATE_HOME": temporary}):
+            # Any leftover last-address state file from older versions is ignored.
+            state_dir = Path(temporary) / "waydroid-manager"
+            state_dir.mkdir(parents=True)
+            (state_dir / "last-address-192.168.233.0").write_text("192.168.233.97\n")
             rok = {"rok": profile("rok", 1)}
             self.assertEqual(cli["allocate_address"](subnet, rok), "192.168.233.2/24")
-            cli["remember_address"](IPv4Interface("192.168.233.7/24"))
-            # .2 to .7 were deleted, but the count continues after .7.
-            self.assertEqual(cli["allocate_address"](subnet, rok), "192.168.233.8/24")
-            self.assertEqual(cli["allocate_address"](subnet, rok | {"x": profile("x", 20)}),
-                             "192.168.233.21/24")
-            cli["remember_address"](IPv4Interface("192.168.233.254/24"))
-            self.assertEqual(cli["allocate_address"](subnet, rok | {"x": profile("x", 2)}),
+            # Freed lower addresses are reused even when higher addresses remain in use.
+            self.assertEqual(cli["allocate_address"](subnet, rok | {"a": profile("a", 90), "b": profile("b", 97)}),
+                             "192.168.233.2/24")
+            self.assertEqual(cli["allocate_address"](subnet, rok | {"x": profile("x", 2), "y": profile("y", 4)}),
                              "192.168.233.3/24")
             self.assertEqual(cli["allocate_address"](IPv4Network("192.168.232.0/24"), {}),
                              "192.168.232.4/24")
+            full = {f"p{i}": profile(f"p{i}", i) for i in range(1, 255)}
+            with self.assertRaisesRegex(ValueError, "no available guest address"):
+                cli["allocate_address"](subnet, full)
 
 
 class DisposableTests(unittest.TestCase):
@@ -390,9 +394,9 @@ class DisposableTests(unittest.TestCase):
         _, after = self.cli["load_profiles"](self.config)
         self.assertNotIn("legacy-box", after)
 
-        # The freed address is not handed out again at once: addresses count up.
+        # The freed address is immediately available for reuse by the next profile.
         replacement = self.add_disposable()
-        self.assertEqual(replacement.address.ip, IPv4Interface(freed_address).ip + 1)
+        self.assertEqual(str(replacement.address), freed_address)
 
     def test_force_delete_rejects_testing_only_active_leases_and_active_runtimes(self):
         _, profiles = self.cli["load_profiles"](self.config)

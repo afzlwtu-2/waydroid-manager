@@ -4,6 +4,16 @@ For agent-run maintenance, use headless Waydroid startup, including any
 required ROK restart. Open or attach a desktop window only on explicit
 request. Native windows disrupt the user's tiled COSMIC workspaces.
 
+2026-12-14T16:02:43Z (agy). Switched `wmctl` IP allocation from counting up to reusing the
+lowest free guest address on the subnet (`.1`–`.254` on an odd `/24`, `.4`–`.254` on an even
+`/24`), removing `last_address`/`remember_address` and the stale
+`$XDG_STATE_HOME/waydroid-manager/last-address-*` state file. Changed `wmctl`,
+`tests/test_manager.py`, `README.md`, `agents/INDEX.md`, `DECISSIONS.md`. Checks: 60/60 unit
+tests (`uv run --offline --with 'mcp>=2.3,<3' python -m unittest tests.test_manager -v`),
+`py_compile`, `git diff --check`, and an isolated temp-config check copying live `profiles.toml`
+(assigned `.2` and `.3` despite `.90`/`.97` in use). Running profiles `claude-signins` (.90)
+and `codex-camera-check` (.97) were left untouched. No live Android container was booted.
+
 2026-12-11T01:20Z (claude). `wmctl status` text output is now an aligned table: a dim
 header, a state with a dot (green ● running, dim ○ stopped, yellow starting/stopping, red ✕
 failed), image, "13 (LineageOS 20.0)" with a yellow ↑ when a newer image exists, short root
