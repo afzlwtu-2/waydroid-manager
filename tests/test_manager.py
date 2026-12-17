@@ -1261,6 +1261,18 @@ class McpTests(unittest.TestCase):
             empty = await server.call_tool("waydroid_release", {})
             self.assertEqual(empty.content[0].text, "No profile is reserved.")
 
+            # Verify MCP instructions and tool schemas advertise bridged and isolated instances.
+            self.assertIn("bridged", server.instructions.lower())
+            self.assertIn("isolated", server.instructions.lower())
+            tools = {tool.name: tool for tool in await server.list_tools()}
+            for tool_name in ("waydroid_add_profile", "waydroid_claim", "waydroid_profile_action"):
+                self.assertIn("bridged", tools[tool_name].description.lower())
+                self.assertIn("isolated", tools[tool_name].description.lower())
+                isolate_schema = tools[tool_name].input_schema["properties"]["isolate"]
+                self.assertIn("bridged", isolate_schema["description"].lower())
+                self.assertIn("isolated", isolate_schema["description"].lower())
+                self.assertIn("adb", isolate_schema["description"].lower())
+
             # Verify isolate flag propagation in add, claim, and profile_action.
             await server.call_tool("waydroid_add_profile", {"profile": "agy-iso", "isolate": True})
             iso_claimed = await server.call_tool("waydroid_claim", {"profile": "agy-iso"})

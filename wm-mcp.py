@@ -10,13 +10,14 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from typing import Literal
+from typing import Annotated, Literal
 
 import anyio
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Image
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field
 import wmlease
 
 WMCTL = Path(__file__).resolve().with_name("wmctl")
@@ -113,11 +114,18 @@ def server_for(config, allowed_profile, testing_agent):
             "profiles) when done; session-created disposable profiles are stopped and deleted "
             "automatically on release or server exit, or can be removed explicitly with "
             "waydroid_delete_profile. Persistent testing profiles can also be claimed and released. "
-            "Profiles default to bridge mode (host_address is the fixed laptop IP reachable from "
-            "each instance, and gateway forwards host loopback services); pass isolate=true to "
-            "block an instance from accessing the laptop."
+            "You can create either bridged or isolated instances: bridge mode is the default "
+            "(isolate=false; laptop and Waydroid subnet can ping and access each other's services "
+            "— host_address is the fixed laptop IP, e.g. 192.168.232.1, and gateway forwards "
+            "laptop 127.0.0.1 loopback services), while isolate=true creates an isolated instance "
+            "blocked from accessing the laptop (ADB, DHCP, and internet/DNS still work). Pass "
+            "isolate=true or isolate=false on waydroid_add_profile, waydroid_claim, or "
+            "waydroid_profile_action (start/restart)."
             if testing_agent else
-            f"This server exposes only {allowed_profile!r}."
+            f"This server exposes only {allowed_profile!r}. Profiles default to bridge mode "
+            "(isolate=false: laptop and Waydroid can ping and access each other's services via "
+            "host_address/gateway); pass isolate=true on waydroid_profile_action (start/restart) "
+            "to isolate the instance from the laptop while keeping ADB working."
         ),
     )
 
@@ -221,7 +229,7 @@ def server_for(config, allowed_profile, testing_agent):
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=True)
     async def waydroid_profiles() -> dict[str, list[dict[str, str | int | float | bool | None]]]:
-        """Show profile availability, reservations, runtime state, ADB targets, image edition, Android/LineageOS/Magisk versions, the latest Waydroid image, and CPU/RAM use."""
+        """Show profile availability, reservations, runtime state, ADB targets, network_mode ('bridge' or 'isolated'), host_address, gateway, image edition, Android/LineageOS/Magisk versions, the latest Waydroid image, and CPU/RAM use."""
         profiles = await get_status(allowed_profile, full=True)
         return {"profiles": [profile for profile in profiles if not testing_agent or profile["testing"]]}
 
@@ -324,13 +332,28 @@ def server_for(config, allowed_profile, testing_agent):
                             os.close(fd)
 
         @mcp.tool(structured_output=True)
-        async def waydroid_claim(profile: str | None = None, headless: bool = True,
-                                 width: int | None = None, height: int | None = None,
-                                 orientation: Orientation | None = None,
-                                 volume: int | None = None,
-                                 isolate: bool | None = None) -> dict[str, str | int | bool]:
+        async def waydroid_claim(
+            profile: str | None = None,
+            headless: bool = True,
+            width: int | None = None,
+            height: int | None = None,
+            orientation: Orientation | None = None,
+            volume: int | None = None,
+            isolate: Annotated[
+                bool | None,
+                Field(
+                    description=(
+                        "Network mode override for this boot: false = bridged (default; laptop "
+                        "and Waydroid can ping and reach each other's services via host_address "
+                        "and gateway), true = isolated (blocks Waydroid from accessing the laptop "
+                        "while keeping ADB, DHCP, and internet working), null = use profile setting."
+                    )
+                ),
+            ] = None,
+        ) -> dict[str, str | int | bool]:
             """Reserve and boot a free test profile (up to 5 concurrently). Pass the exact name for a disposable profile.
-            Defaults to bridge mode (host_address reaches the laptop); pass isolate=true to block laptop access."""
+            Supports both bridged (default, isolate=false; returns host_address/gateway for laptop access) and
+            isolated (isolate=true; blocks laptop access while keeping ADB working) boots."""
             options = launch_options(headless, width, height, orientation, volume, isolate)
             if profile is not None:
                 async with profile_gate(profile):
@@ -356,12 +379,26 @@ def server_for(config, allowed_profile, testing_agent):
             return f"{', '.join(released)} released."
 
     @mcp.tool()
-    async def waydroid_profile_action(profile: str, action: Literal["start", "stop", "restart"],
-                                      headless: bool | None = None, width: int | None = None,
-                                      height: int | None = None, orientation: Orientation | None = None,
-                                      volume: int | None = None,
-                                      isolate: bool | None = None) -> str:
-        """Start, stop or restart a profile. Start and restart accept display options, media volume (0–100), and isolate (true blocks laptop access, false uses bridge mode)."""
+    async def waydroid_profile_action(
+        profile: str,
+        action: Literal["start", "stop", "restart"],
+        headless: bool | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        orientation: Orientation | None = None,
+        volume: int | None = None,
+        isolate: Annotated[
+            bool | None,
+            Field(
+                description=(
+                    "Network mode for start/restart: false = bridged (laptop and Waydroid can "
+                    "ping and access each other's services), true = isolated (blocks Waydroid "
+                    "from accessing the laptop while keeping ADB working), null = keep profile/current mode."
+                )
+            ),
+        ] = None,
+    ) -> str:
+        """Start, stop or restart a profile. Start and restart accept display options, media volume (0–100), and isolate (false for bridged mode, true for isolated mode with ADB still working)."""
         async with profile_gate(profile):
             async with state_gate:
                 check_profile(profile)
@@ -385,15 +422,32 @@ def server_for(config, allowed_profile, testing_agent):
 
     if allowed_profile is None:
         @mcp.tool()
-        async def waydroid_add_profile(profile: str | None = None, width: int = 1280, height: int = 720,
-                                       headless: bool = True, address: str | None = None,
-                                       testing: bool = True, disposable: bool = True,
-                                       gapps: bool = False, isolate: bool = False,
-                                       name: str | None = None) -> str:
-            """Create a disposable profile prefixed with your agent name. Auto-deleted on release or server exit.
-            It boots the VANILLA image (no Google apps, no Play Protect notification); gapps=true boots GAPPS.
-            Defaults to bridge mode (laptop and Waydroid subnet can access each other's services); pass
-            isolate=true to block the instance from accessing the laptop. `name` is accepted as an alias of `profile`."""
+        async def waydroid_add_profile(
+            profile: str | None = None,
+            width: int = 1280,
+            height: int = 720,
+            headless: bool = True,
+            address: str | None = None,
+            testing: bool = True,
+            disposable: bool = True,
+            gapps: bool = False,
+            isolate: Annotated[
+                bool,
+                Field(
+                    description=(
+                        "Create a bridged (false, default) or isolated (true) instance. "
+                        "Bridged instances can ping and access laptop services via host_address/gateway "
+                        "and the laptop can reach their services; isolated instances cannot access the "
+                        "laptop while keeping ADB, DHCP, and internet working."
+                    )
+                ),
+            ] = False,
+            name: str | None = None,
+        ) -> str:
+            """Create a bridged (default, isolate=false) or isolated (isolate=true) disposable profile prefixed with your agent name.
+            Auto-deleted on release or server exit. Boots VANILLA by default (gapps=true boots GAPPS).
+            Bridged profiles can ping and reach laptop services via host_address/gateway; isolated profiles
+            cannot access the laptop while keeping ADB working. `name` is accepted as an alias of `profile`."""
             if profile is None or name is not None and name != profile:
                 if profile is not None:
                     raise ToolError("Pass the new profile name once, as profile.")
