@@ -172,6 +172,10 @@ class Network:
     def members(self):
         return self.runtime / "members"
 
+    @property
+    def isolated(self):
+        return self.runtime / "isolated"
+
 
 def guest_mac(ip):
     # Tie the DHCP identity to the configured address so it survives IP reuse.
@@ -293,7 +297,7 @@ def systemd_command(args):
 
 
 def start(instance, images, address, width, height, display, adb_key, magisk, imported_stock,
-          media_percent=None, play_services=True):
+          media_percent=None, play_services=True, isolated=False):
     active, _, _ = systemd_status(instance)
     if active != "inactive":
         raise RuntimeError(f"{instance.name} is {active}; stop it before starting again")
@@ -307,7 +311,7 @@ def start(instance, images, address, width, height, display, adb_key, magisk, im
         "adb_vendor_keys": os.environ.get("ADB_VENDOR_KEYS", ""),
         "magisk": bool(magisk), "compositor": str(Path(compositor).resolve()) if compositor else "",
         "imported_stock": imported_stock, "media_percent": media_percent,
-        "play_services": play_services,
+        "play_services": play_services, "isolated": bool(isolated),
     }
     privileged("start", instance.name, json.dumps(request), timeout=START_TIMEOUT)
 
@@ -355,6 +359,7 @@ def launch_unit(instance, properties, command, r):
         "" if r["media_percent"] is None else str(r["media_percent"]),
         "gms" if r["play_services"] else "no-gms",
         *(('disposable',) if instance.disposable else ()),
+        *(('isolated',) if r["isolated"] else ()),
         timeout=START_TIMEOUT)
 
 
@@ -384,13 +389,13 @@ def require_executable(value):
 def validate_start_request(uid, request):
     expected = {"instance", "disposable", "images", "address", "width", "height", "display", "adb_key",
                 "adb_binary", "adb_vendor_keys", "magisk", "compositor", "imported_stock",
-                "media_percent", "play_services"}
+                "media_percent", "play_services", "isolated"}
     if not isinstance(request, dict) or set(request) != expected:
         raise ValueError("malformed start request")
     r = dict(request)
     if not isinstance(r["instance"], str) or not INSTANCE_NAME.fullmatch(r["instance"]):
         raise ValueError("invalid instance name")
-    for key in ("disposable", "magisk", "imported_stock", "play_services"):
+    for key in ("disposable", "magisk", "imported_stock", "play_services", "isolated"):
         if type(r[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
     if r["disposable"] and (not DISPOSABLE_INSTANCE.fullmatch(r["instance"]) or r["imported_stock"]):
@@ -829,7 +834,148 @@ def bridge_alias(instance):
         return None
 
 
+def host_ipv4_addresses(network):
+    """Host IPv4 addresses/CIDRs that isolated guests must not reach via slirp4netns."""
+    addresses = {"127.0.0.0/8", str(network.host), str(network.gateway)}
+    try:
+        links = json.loads(output("ip", "-j", "-4", "addr", "show"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        links = []
+    for link in links:
+        for info in link.get("addr_info", ()):
+            local = info.get("local")
+            if not local:
+                continue
+            try:
+                ip = IPv4Address(local)
+            except ValueError:
+                continue
+            if not ip.is_loopback and ip != network.dns:
+                addresses.add(str(ip))
+    return sorted(addresses)
+
+
+def _iptables_has_input_chain():
+    return (shutil.which("iptables") is not None
+            and subprocess.run(["nft", "list", "chain", "ip", "filter", "INPUT"],
+                               capture_output=True, timeout=12).returncode == 0)
+
+
+def host_firewall_allow(network):
+    """Allow host-bound traffic from this Waydroid bridge past host firewalls while active.
+
+    Per-instance isolation is still enforced independently by table inet <network.firewall>.
+    """
+    if _iptables_has_input_chain():
+        spec = ["-i", network.bridge, "-j", "ACCEPT", "-m", "comment", "--comment", network.tag]
+        present = subprocess.run(["iptables", "-C", "INPUT", *spec],
+                                 capture_output=True, timeout=12).returncode == 0
+        if not present:
+            run("iptables", "-I", "INPUT", "1", *spec)
+    if shutil.which("firewall-cmd") is not None:
+        active = subprocess.run(["firewall-cmd", "--state"], capture_output=True,
+                                text=True, timeout=6).returncode == 0
+        if active:
+            subprocess.run(["firewall-cmd", "--zone=trusted", f"--add-interface={network.bridge}"],
+                           capture_output=True, text=True, timeout=12)
+
+
+def host_firewall_cleanup(network):
+    if _iptables_has_input_chain():
+        spec = ["-i", network.bridge, "-j", "ACCEPT", "-m", "comment", "--comment", network.tag]
+        for _ in range(8):
+            if subprocess.run(["iptables", "-C", "INPUT", *spec],
+                              capture_output=True, timeout=12).returncode != 0:
+                break
+            subprocess.run(["iptables", "-D", "INPUT", *spec], capture_output=True, timeout=12)
+    if shutil.which("firewall-cmd") is not None:
+        active = subprocess.run(["firewall-cmd", "--state"], capture_output=True,
+                                text=True, timeout=6).returncode == 0
+        if active:
+            subprocess.run(["firewall-cmd", "--zone=trusted", f"--remove-interface={network.bridge}"],
+                           capture_output=True, text=True, timeout=12)
+
+
+def network_firewall_rules(network, tap):
+    bridge = network.bridge
+    addrs = ", ".join(host_ipv4_addresses(network))
+    return f'''
+create table bridge {network.firewall} {{
+    comment "{network.tag}"
+    set isolated_guests {{
+        type ipv4_addr
+    }}
+    set isolated_macs {{
+        type ether_addr
+    }}
+    set host_addrs {{
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = {{ {addrs} }}
+    }}
+    chain forward {{
+        type filter hook forward priority -300; policy accept;
+        oifname "{tap}" udp sport 68 udp dport 67 drop
+        oifname "{tap}" ip saddr @isolated_guests ip daddr @host_addrs drop
+        oifname "{tap}" ether saddr @isolated_macs ip daddr @host_addrs drop
+        oifname "{tap}" ether saddr @isolated_macs meta protocol ip6 drop
+    }}
+}}
+create table inet {network.firewall} {{
+    comment "{network.tag}"
+    set isolated_guests {{
+        type ipv4_addr
+    }}
+    set isolated_macs {{
+        type ether_addr
+    }}
+    chain input {{
+        type filter hook input priority -10; policy accept;
+        iifname "{bridge}" ct state established,related accept
+        iifname "{bridge}" udp sport 68 udp dport 67 accept
+        iifname "{bridge}" ip saddr @isolated_guests drop
+        iifname "{bridge}" ether saddr @isolated_macs drop
+    }}
+    chain forward {{
+        type filter hook forward priority -10; policy accept;
+        iifname "{bridge}" oifname != "{bridge}" drop
+        oifname "{bridge}" iifname != "{bridge}" drop
+    }}
+}}
+'''
+
+
+def apply_guest_isolation(network, ip, isolated):
+    mac = guest_mac(ip)
+    if isolated:
+        addrs = ", ".join(host_ipv4_addresses(network))
+        script = (
+            f"flush set bridge {network.firewall} host_addrs\n"
+            f"add element bridge {network.firewall} host_addrs {{ {addrs} }}\n"
+            f"add element bridge {network.firewall} isolated_guests {{ {ip} }}\n"
+            f"add element bridge {network.firewall} isolated_macs {{ {mac} }}\n"
+            f"add element inet {network.firewall} isolated_guests {{ {ip} }}\n"
+            f"add element inet {network.firewall} isolated_macs {{ {mac} }}\n"
+        )
+        try:
+            run("nft", "-f", "-", input=script)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                f"{network.subnet} bridge predates --isolate support; stop running profiles on it first"
+            ) from error
+    else:
+        script = (
+            f"destroy element bridge {network.firewall} isolated_guests {{ {ip} }}\n"
+            f"destroy element bridge {network.firewall} isolated_macs {{ {mac} }}\n"
+            f"destroy element inet {network.firewall} isolated_guests {{ {ip} }}\n"
+            f"destroy element inet {network.firewall} isolated_macs {{ {mac} }}\n"
+        )
+        subprocess.run(["nft", "-f", "-"], input=script, text=True, capture_output=True, timeout=12)
+
+
 def cleanup_network(instance):
+    host_firewall_cleanup(instance)
     for family in ("bridge", "inet"):
         result = subprocess.run(["nft", "-j", "list", "table", family, instance.firewall],
                                 capture_output=True, text=True, timeout=12)
@@ -850,7 +996,7 @@ def network_lock():
         yield
 
 
-def join_network(instance, address):
+def join_network(instance, address, isolated=False):
     """Add the instance to the shared network of its /24, starting it if needed.
 
     Returns the joined Network and its bridge ifindex."""
@@ -885,8 +1031,24 @@ def join_network(instance, address):
         for member in network.members.iterdir():
             if member.read_text() == str(ip):
                 raise ValueError(f"{ip} is already in use by instance {member.name}")
-        with (network.members / instance.name).open("x") as member:
+        member_path = network.members / instance.name
+        with member_path.open("x") as member:
             member.write(str(ip))
+        isolated_path = network.isolated / instance.name
+        try:
+            if isolated:
+                network.isolated.mkdir(mode=0o700, exist_ok=True)
+                apply_guest_isolation(network, ip, True)
+                isolated_path.write_text(str(ip))
+            elif isolated_path.exists():
+                apply_guest_isolation(network, ip, False)
+                isolated_path.unlink(missing_ok=True)
+        except Exception:
+            member_path.unlink(missing_ok=True)
+            isolated_path.unlink(missing_ok=True)
+            if not any(network.members.iterdir()):
+                subprocess.run(["systemctl", "stop", network.unit], capture_output=True, timeout=20)
+            raise
         return network, network_ifindex(network)
 
 
@@ -895,9 +1057,21 @@ def leave_network(instance, network):
         active, _, _ = systemd_status(network)
         if active == "inactive":
             return
-        (network.members / instance.name).unlink(missing_ok=True)
+        member_path = network.members / instance.name
+        isolated_path = network.isolated / instance.name
+        ip_text = None
+        if member_path.is_file():
+            ip_text = member_path.read_text().strip()
+        was_isolated = isolated_path.exists()
+        member_path.unlink(missing_ok=True)
+        isolated_path.unlink(missing_ok=True)
         if not network.members.is_dir() or not any(network.members.iterdir()):
             run("systemctl", "stop", network.unit, timeout=20)
+        elif was_isolated and ip_text:
+            try:
+                apply_guest_isolation(network, IPv4Address(ip_text), False)
+            except ValueError:
+                pass
 
 
 def network_ifindex(network):
@@ -912,6 +1086,7 @@ def start_network(network, children):
     subnet = network.subnet
     host, gateway, dns = network.host, network.gateway, network.dns
     network.members.mkdir(mode=0o700)
+    network.isolated.mkdir(mode=0o700, exist_ok=True)
     hosts = network.runtime / "dhcp-hosts"
     hosts.write_text("".join(f"{guest_mac(ip)},id:*,{ip},infinite\n" for ip in subnet.hosts() if ip > dns))
 
@@ -925,31 +1100,17 @@ def start_network(network, children):
     run("ip", "link", "set", "dev", bridge, "up")
 
     # The TAP belongs to the slirp process through its fd. Dropping DHCP requests
-    # to it lets dnsmasq assign the configured address to each guest.
+    # to it lets dnsmasq assign the configured address to each guest. Host loopback
+    # is allowed for bridge-mode guests; isolated guests are blocked from the host
+    # in both the inet input chain and the bridge forward chain.
     with open("/dev/net/tun", "r+b", buffering=0) as tun:
         fcntl.ioctl(tun, 0x400454CA, struct.pack("16sH22x", tap.encode(), 0x0002 | 0x1000 | 0x8000))
-        rules = f'''
-create table bridge {network.firewall} {{
-    comment "{network.tag}"
-    chain forward {{
-        type filter hook forward priority -300; policy accept;
-        oifname "{tap}" udp sport 68 udp dport 67 drop
-    }}
-}}
-create table inet {network.firewall} {{
-    comment "{network.tag}"
-    chain forward {{
-        type filter hook forward priority -10; policy accept;
-        iifname "{bridge}" oifname != "{bridge}" drop
-        oifname "{bridge}" iifname != "{bridge}" drop
-    }}
-}}
-'''
-        run("nft", "-f", "-", input=rules)
+        run("nft", "-f", "-", input=network_firewall_rules(network, tap))
+        host_firewall_allow(network)
         run("ip", "link", "set", "dev", tap, "master", bridge, "up")
         children.append(subprocess.Popen(
             ["slirp4netns", "--netns-type=tapfd", f"--cidr={subnet}",
-             "--disable-host-loopback", str(tun.fileno())], pass_fds=(tun.fileno(),),
+             str(tun.fileno())], pass_fds=(tun.fileno(),),
             user="nobody", group=pwd.getpwnam("nobody").pw_gid, extra_groups=[]))
 
     children.append(subprocess.Popen(
@@ -1146,7 +1307,7 @@ def failure_reason(instance, since):
 
 
 def serve(instance, images, address, width, height, display, adb_key, adb_binary, adb_vendor_keys,
-          magisk, compositor, imported_stock, media_percent, play_services=True):
+          magisk, compositor, imported_stock, media_percent, play_services=True, isolated=False):
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     children = []
@@ -1166,7 +1327,11 @@ def serve(instance, images, address, width, height, display, adb_key, adb_binary
         session_socket = display.stat()
         rootfs = mount_images(instance, images)
         binderfs = mount_binder(instance)
-        network, ifindex = join_network(instance, address)
+        network, ifindex = join_network(instance, address, isolated=isolated)
+        if isolated:
+            (instance.runtime / "isolated").write_text("1\n")
+        else:
+            (instance.runtime / "isolated").unlink(missing_ok=True)
         # Android reports the link prefix: /23 for an odd /24.
         link_address = IPv4Interface(f"{address.ip}/{network.subnet.prefixlen}")
         write_container_config(instance, rootfs, binderfs, cgroup, width, height, display, adb_key, magisk,
@@ -1272,14 +1437,18 @@ def main():
          magisk, compositor, imported_stock, media_percent, services, *mode) = args
         if services not in ("gms", "no-gms"):
             raise ValueError("invalid Google services mode")
-        if mode:
-            if mode != ["disposable"] or not DISPOSABLE_INSTANCE.fullmatch(name) or imported_stock == "yes":
+        flags = set(mode)
+        if len(flags) != len(mode) or not flags <= {"disposable", "isolated"}:
+            raise ValueError("invalid service mode flags")
+        if "disposable" in flags:
+            if not DISPOSABLE_INSTANCE.fullmatch(name) or imported_stock == "yes":
                 raise ValueError("invalid disposable service invocation")
             instance = Instance(name, int(uid), disposable=True)
         serve(instance, Path(images), IPv4Interface(address), int(width), int(height),
               Path(display) if display else None, Path(adb_key) if adb_key else None, adb_binary,
               adb_vendor_keys, Path(magisk) if magisk else None, compositor, imported_stock == "yes",
-              int(media_percent) if media_percent else None, services == "gms")
+              int(media_percent) if media_percent else None, services == "gms",
+              isolated="isolated" in flags)
     else:
         raise ValueError("unexpected Waydroid Manager service invocation")
 

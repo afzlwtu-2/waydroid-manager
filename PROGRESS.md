@@ -4,6 +4,27 @@ For agent-run maintenance, use headless Waydroid startup, including any
 required ROK restart. Open or attach a desktop window only on explicit
 request. Native windows disrupt the user's tiled COSMIC workspaces.
 
+2026-12-17T05:11:10Z (agy). Added default host-guest bridge mode with `--isolate` opt-out
+(CLI + MCP) and `wmctl attach --all`. Changed `wmruntime.py`, `wmctl`, `wm-mcp.py`,
+`tests/test_manager.py`, `README.md`, `agents/INDEX.md`. Bridge mode allows host-bound
+traffic on the active Waydroid bridge past host firewalls (`iptables` INPUT / `firewalld`
+trusted zone, cleaned up when the last profile stops) and enables `slirp4netns` host
+loopback, so every guest can ping and reach host services at `host_address` (`192.168.232.1`)
+and host `127.0.0.1` services at `gateway` (`192.168.232.2`), while the host pings and reaches
+all guest services directly. Per-instance `--isolate` (`wmctl add/start/restart --isolate`,
+MCP `isolate=true`) blocks the guest's IP and MAC from the host (`inet` input chain + `bridge`
+forward `@host_addrs` set) while keeping DHCP, internet/DNS, and host-initiated ADB working.
+`wmctl attach --all` raises native Wayland windows and opens `scrcpy` viewers in parallel for
+every running profile. Checks: 63/63 unit tests (`uv run --offline --with 'mcp>=2.3,<3'
+python -m unittest tests.test_manager -v`), `py_compile`, `git diff --check`. Live check with
+concurrent disposable headless VANILLA profiles `agy-bridge` (192.168.233.2) and `agy-iso`
+(192.168.233.3, `--isolate`): verified bidirectional ping, guest->laptop TCP on non-UFW port
+18765 (`192.168.232.1`) and loopback 18766 (`192.168.232.2`), laptop->guest TCP 18767, and
+full blocking of ping/host/loopback/wlan0 from `agy-iso` while keeping internet and ADB shell
+working; post-cleanup host snapshot (`ip addr`, `ip route`, `nft`, `iptables INPUT`, units)
+matched pre-test state identically. Pending: reload long-lived `wm-mcp.py` servers to pick up
+the new `isolate` parameter and `host_address`/`network_mode` output fields.
+
 2026-12-14T16:09:07Z (agy). Pushed `main` (`9247d37..8af3194`) to
 `https://github.com/afzlwtu-2/waydroid-manager`, tagged `v0.1.0` on `8af3194`, and published
 GitHub release `https://github.com/afzlwtu-2/waydroid-manager/releases/tag/v0.1.0`. Logged

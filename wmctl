@@ -15,6 +15,7 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,7 @@ class Profile:
     testing: bool = False
     disposable: bool = False
     gapps: bool = True
+    isolated: bool = False
 
     @property
     def backend(self):
@@ -85,6 +87,8 @@ class Profile:
             "link": str(self.network.subnet),
             "host_address": str(self.network.host),
             "gateway": str(self.network.gateway),
+            "network_mode": "isolated" if self.isolated else "bridge",
+            "isolated": self.isolated,
             "adb_target": self.adb_target,
             "headless": self.headless,
             "imported_stock": self.imported_stock,
@@ -133,8 +137,9 @@ def load_profiles(path):
         testing = entry.get("testing", False)
         disposable = entry.get("disposable", False)
         gapps = entry.get("gapps", True)
-        if any(type(value) is not bool for value in (imported, headless, testing, disposable, gapps)):
-            raise ValueError(f"{name}: imported_stock, headless, testing, disposable and gapps must be booleans")
+        isolated = entry.get("isolated", False)
+        if any(type(value) is not bool for value in (imported, headless, testing, disposable, gapps, isolated)):
+            raise ValueError(f"{name}: imported_stock, headless, testing, disposable, gapps and isolated must be booleans")
         if imported and testing:
             raise ValueError(f"{name}: imported stock profiles cannot join the testing pool")
         if name == "default" or not PROFILE_NAME.fullmatch(name):
@@ -165,7 +170,7 @@ def load_profiles(path):
         if key is not None and not key.is_absolute():
             key = path.resolve().parent / key
         profiles[name] = Profile(name, instance, address, width, height, key, headless, imported, testing,
-                                 disposable, gapps)
+                                 disposable, gapps, isolated)
         instances.add(instance)
         addresses.add(address.ip)
     return images, profiles
@@ -260,6 +265,8 @@ def new_profile(config, args, import_stock=False):
             values["adb_public_key"] = args.adb_public_key
         if disposable:
             values["disposable"] = True
+        if getattr(args, "isolated", False):
+            values["isolated"] = True
         entry = f"\n[profiles.{args.profile}]\n" + "".join(
             f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in values.items())
         with staged_config(config, text.rstrip() + "\n" + entry) as draft:
@@ -893,15 +900,85 @@ def status_footer(channels, updates):
     return footer + ("  ↑ newer image available" if updates else "")
 
 
+def attach_all(profiles):
+    runtime.wayland_socket()
+    running = []
+    for profile in profiles.values():
+        active, _, target = runtime.systemd_status(profile.backend)
+        if active == "active" and target:
+            running.append((profile, target))
+    if not running:
+        raise ValueError("no running profiles to attach")
+
+    viewers = []
+    failed = False
+    for profile, target in running:
+        backend = profile.backend
+        try:
+            if not (backend.runtime / "wayland").is_dir():
+                show_native_window(backend)
+                print(f"{profile.name} uses its native Wayland window.")
+                continue
+            if not shutil.which("scrcpy"):
+                raise ValueError("install scrcpy to attach to headless profiles")
+            env = adb_environment(backend)
+            runtime.run("adb", "connect", target, capture_output=True, env=env)
+            runtime.run("adb", "-s", target, "get-state", capture_output=True, env=env)
+            process = subprocess.Popen(
+                ["scrcpy", "--serial", target, "--no-audio",
+                 "--no-clipboard-autosync", "--window-title",
+                 f"Waydroid Manager — {profile.name}"],
+                env=env,
+            )
+            viewers.append((profile.name, process))
+            print(f"{profile.name}: opened scrcpy viewer ({target}).")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"wmctl: {profile.name}: {error}", file=sys.stderr)
+            failed = True
+
+    if not viewers:
+        return 1 if failed else 0
+
+    stopped = False
+
+    def stop_viewers(_signum=None, _frame=None):
+        nonlocal stopped
+        stopped = True
+        for _, process in viewers:
+            if process.poll() is None:
+                process.terminate()
+
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, stop_viewers)
+    try:
+        for _, process in viewers:
+            code = process.wait()
+            if code != 0 and not stopped:
+                failed = True
+    except KeyboardInterrupt:
+        stop_viewers()
+        for _, process in viewers:
+            process.wait()
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+    return 1 if failed else 0
+
+
 def start_profile(args, images, profile):
     backend = profile.backend
     headless = args.headless
-    if headless is None and args.command == "restart":
+    isolated = getattr(args, "isolated", None)
+    if args.command == "restart" and (headless is None or isolated is None):
         active, _, _ = runtime.systemd_status(backend)
         if active == "active":
-            headless = (backend.runtime / "wayland").is_dir()
+            if headless is None:
+                headless = (backend.runtime / "wayland").is_dir()
+            if isolated is None:
+                isolated = (backend.runtime / "isolated").is_file()
     if headless is not None:
         profile = replace(profile, headless=headless)
+    if isolated is not None:
+        profile = replace(profile, isolated=isolated)
     width = profile.width if args.width is None else args.width
     height = profile.height if args.height is None else args.height
     if not 1 <= width <= 9999 or not 0 <= height <= 9999:
@@ -924,13 +1001,14 @@ def start_profile(args, images, profile):
     try:
         runtime.start(backend, images, profile.address, width, height,
                       display, adb_key, wmandroid.MAGISK_INIT, profile.imported_stock,
-                      args.percent, profile.gapps)
+                      args.percent, profile.gapps, profile.isolated)
     except subprocess.SubprocessError as error:
         raise RuntimeError(f"{profile.name} failed to start. Run wmctl logs {profile.name}") from error
     finally:
         if profile.disposable:
             runtime.record_disposable_activity(backend)
-    print(f"{profile.name} is ready at {profile.adb_target} ({width}x{height})")
+    network_note = "isolated" if profile.isolated else f"host {profile.network.host}"
+    print(f"{profile.name} is ready at {profile.adb_target} ({network_note}, {width}x{height})")
 
 
 def main():
@@ -968,6 +1046,12 @@ def main():
                                help="set Android media volume from 0 to 100")
             audio.add_argument("--mute", dest="percent", action="store_const", const=0,
                                help="start with Android media volume at zero")
+            network_mode = lifecycle.add_mutually_exclusive_group()
+            network_mode.add_argument("--bridge", dest="isolated", action="store_false",
+                                      help="allow host/laptop and Waydroid subnet access (default)")
+            network_mode.add_argument("--isolate", dest="isolated", action="store_true",
+                                      help="block this Waydroid instance from accessing the host/laptop")
+            lifecycle.set_defaults(isolated=None)
     for command, help_text in (
         ("add", "register a new independent profile"),
         ("import-stock", "clone the stopped stock Waydroid data into a new profile"),
@@ -983,6 +1067,8 @@ def main():
         mode.add_argument("--window", dest="headless", action="store_false")
         create.set_defaults(headless=True)
         create.add_argument("--adb-public-key")
+        create.add_argument("--isolate", dest="isolated", action="store_true",
+                            help="block this profile from accessing the host/laptop (default: bridge mode)")
         if command == "add":
             create.add_argument("--testing", action="store_true", help="include the new profile in the testing pool")
             create.add_argument("--disposable", action="store_true", help="allow deleting this profile and its data")
@@ -997,7 +1083,9 @@ def main():
     delete.add_argument("-f", "--force", action="store_true",
                         help="also delete a non-disposable profile and all of its data")
     delete.add_argument("--testing-only", action="store_true", help=argparse.SUPPRESS)
-    commands.add_parser("attach", help="show the native window or open a headless viewer").add_argument("profile")
+    attach = commands.add_parser("attach", help="show the native window or open a headless viewer")
+    attach.add_argument("profile", nargs="?", help="running profile to attach")
+    attach.add_argument("--all", action="store_true", help="attach to every running profile")
     volume = commands.add_parser("volume", help="read or set a running profile's Android media volume")
     volume.add_argument("profile")
     audio = volume.add_mutually_exclusive_group()
@@ -1165,6 +1253,8 @@ def main():
                 update = (latest["datetime"] > info["build_utc"]
                           if latest and info.get("build_utc") else None)
                 cpu, memory = usage.get(profile.name, (None, None))
+                isolated = ((profile.backend.runtime / "isolated").is_file()
+                            if active == "active" else profile.isolated)
                 if args.json:
                     states.append({"profile": profile.name, "state": active, "substate": substate,
                                    "instance": profile.instance, "testing": profile.testing,
@@ -1181,7 +1271,12 @@ def main():
                                    "update_available": update,
                                    "cpu_percent": cpu, "memory_bytes": memory,
                                    "available": available, "reserved_by": reserved_by,
-                                   "adb_target": target, "configured_width": profile.width,
+                                   "adb_target": target,
+                                   "host_address": str(profile.network.host),
+                                   "gateway": str(profile.network.gateway),
+                                   "network_mode": "isolated" if isolated else "bridge",
+                                   "isolated": isolated,
+                                   "configured_width": profile.width,
                                    "configured_height": profile.height,
                                    "width": width, "height": height,
                                    "orientation": orientation, "rotation": rotation,
@@ -1200,6 +1295,8 @@ def main():
                                      f"in use by {reserved_by}" if reserved_by else "in use")
                     if profile.disposable:
                         notes.append("disposable")
+                    if isolated:
+                        notes.append("isolated")
                     if autostart_target(profile.name):
                         notes.append("autostart")
                     android = "?"
@@ -1245,6 +1342,12 @@ def main():
             if args.testing is not None:
                 command.extend(("--testing", args.testing))
             os.execv(uv, command)
+
+        if args.command == "attach":
+            if bool(args.all) == bool(args.profile):
+                raise ValueError("pass either a profile name or --all")
+            if args.all:
+                return attach_all(profiles)
 
         profile = profiles[name]
         backend = profile.backend

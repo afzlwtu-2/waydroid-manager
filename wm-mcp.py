@@ -25,15 +25,21 @@ MAX_TESTING_SESSIONS = 5
 Orientation = Literal["portrait", "landscape"]
 
 
-def launch_options(headless, width, height, orientation, volume):
+def launch_options(headless, width, height, orientation, volume, isolate=None):
     options = []
     if headless is not None:
         options.append("--headless" if headless else "--window")
+    if isolate is not None:
+        options.append("--isolate" if isolate else "--bridge")
     for flag, value in (("--width", width), ("--height", height), ("--orientation", orientation),
                         ("--volume", volume)):
         if value is not None:
             options.extend((flag, str(value)))
     return options
+
+
+CLAIM_FIELDS = ("profile", "adb_target", "host_address", "gateway", "network_mode", "isolated",
+                "width", "height", "headless", "edition")
 
 
 def command_text(output):
@@ -106,7 +112,10 @@ def server_for(config, allowed_profile, testing_agent):
             "Call waydroid_release with the profile name (or omit it to release all claimed "
             "profiles) when done; session-created disposable profiles are stopped and deleted "
             "automatically on release or server exit, or can be removed explicitly with "
-            "waydroid_delete_profile. Persistent testing profiles can also be claimed and released."
+            "waydroid_delete_profile. Persistent testing profiles can also be claimed and released. "
+            "Profiles default to bridge mode (host_address is the fixed laptop IP reachable from "
+            "each instance, and gateway forwards host loopback services); pass isolate=true to "
+            "block an instance from accessing the laptop."
             if testing_agent else
             f"This server exposes only {allowed_profile!r}."
         ),
@@ -217,7 +226,7 @@ def server_for(config, allowed_profile, testing_agent):
         return {"profiles": [profile for profile in profiles if not testing_agent or profile["testing"]]}
 
     if testing_agent:
-        async def refresh_claimed(name, options, width, height, orientation, volume):
+        async def refresh_claimed(name, options, width, height, orientation, volume, isolate):
             status, = await get_status(name)
             if status["state"] == "inactive":
                 await start_with_retry(name, options)
@@ -226,7 +235,9 @@ def server_for(config, allowed_profile, testing_agent):
                 raise ToolError("Use waydroid_profile_action restart to resize the running test profile.")
             elif volume is not None:
                 raise ToolError("Use waydroid_volume to change audio on the running test profile.")
-            return {key: status[key] for key in ("profile", "adb_target", "width", "height", "headless", "edition")}
+            elif isolate is not None and status.get("isolated") != isolate:
+                raise ToolError("Use waydroid_profile_action restart to change network isolation on the running test profile.")
+            return {key: status[key] for key in CLAIM_FIELDS if key in status}
 
         async def reserve_candidate(profile, height):
             async with state_gate:
@@ -304,7 +315,7 @@ def server_for(config, allowed_profile, testing_agent):
                 async with state_gate:
                     reservations[name] = fd
                 current, = await get_status(name)
-                return {key: current[key] for key in ("profile", "adb_target", "width", "height", "headless", "edition")}
+                return {key: current[key] for key in CLAIM_FIELDS if key in current}
             finally:
                 with anyio.CancelScope(shield=True):
                     async with state_gate:
@@ -316,14 +327,16 @@ def server_for(config, allowed_profile, testing_agent):
         async def waydroid_claim(profile: str | None = None, headless: bool = True,
                                  width: int | None = None, height: int | None = None,
                                  orientation: Orientation | None = None,
-                                 volume: int | None = None) -> dict[str, str | int | bool]:
-            """Reserve and boot a free test profile (up to 5 concurrently). Pass the exact name for a disposable profile."""
-            options = launch_options(headless, width, height, orientation, volume)
+                                 volume: int | None = None,
+                                 isolate: bool | None = None) -> dict[str, str | int | bool]:
+            """Reserve and boot a free test profile (up to 5 concurrently). Pass the exact name for a disposable profile.
+            Defaults to bridge mode (host_address reaches the laptop); pass isolate=true to block laptop access."""
+            options = launch_options(headless, width, height, orientation, volume, isolate)
             if profile is not None:
                 async with profile_gate(profile):
                     reserved = await reserve_candidate(profile, height)
                     if reserved is None:
-                        return await refresh_claimed(profile, options, width, height, orientation, volume)
+                        return await refresh_claimed(profile, options, width, height, orientation, volume, isolate)
                     name, fd = reserved
                     return await boot_claimed(name, fd, options)
             name, fd = await reserve_candidate(None, height)
@@ -346,14 +359,17 @@ def server_for(config, allowed_profile, testing_agent):
     async def waydroid_profile_action(profile: str, action: Literal["start", "stop", "restart"],
                                       headless: bool | None = None, width: int | None = None,
                                       height: int | None = None, orientation: Orientation | None = None,
-                                      volume: int | None = None) -> str:
-        """Start, stop or restart a profile. Start and restart accept display options and media volume (0–100)."""
+                                      volume: int | None = None,
+                                      isolate: bool | None = None) -> str:
+        """Start, stop or restart a profile. Start and restart accept display options, media volume (0–100), and isolate (true blocks laptop access, false uses bridge mode)."""
         async with profile_gate(profile):
             async with state_gate:
                 check_profile(profile)
             if action == "stop" and volume is not None:
                 raise ToolError("Set volume on a start or restart, or use waydroid_volume.")
-            options = launch_options(headless, width, height, orientation, volume) if action != "stop" else ()
+            if action == "stop" and isolate is not None:
+                raise ToolError("Set isolate on a start or restart.")
+            options = launch_options(headless, width, height, orientation, volume, isolate) if action != "stop" else ()
             result = await wmctl(action, profile, *options, timeout=305)
         return command_text(result.stdout) or f"{profile} stopped."
 
@@ -372,10 +388,12 @@ def server_for(config, allowed_profile, testing_agent):
         async def waydroid_add_profile(profile: str | None = None, width: int = 1280, height: int = 720,
                                        headless: bool = True, address: str | None = None,
                                        testing: bool = True, disposable: bool = True,
-                                       gapps: bool = False, name: str | None = None) -> str:
+                                       gapps: bool = False, isolate: bool = False,
+                                       name: str | None = None) -> str:
             """Create a disposable profile prefixed with your agent name. Auto-deleted on release or server exit.
             It boots the VANILLA image (no Google apps, no Play Protect notification); gapps=true boots GAPPS.
-            `name` is accepted as an alias of `profile`."""
+            Defaults to bridge mode (laptop and Waydroid subnet can access each other's services); pass
+            isolate=true to block the instance from accessing the laptop. `name` is accepted as an alias of `profile`."""
             if profile is None or name is not None and name != profile:
                 if profile is not None:
                     raise ToolError("Pass the new profile name once, as profile.")
@@ -395,6 +413,8 @@ def server_for(config, allowed_profile, testing_agent):
             options.extend(("--testing", "--disposable"))
             if gapps:
                 options.append("--gapps")
+            if isolate:
+                options.append("--isolate")
             async with profile_gate(profile):
                 result = await wmctl("add", *options, "--", profile)
                 async with state_gate:

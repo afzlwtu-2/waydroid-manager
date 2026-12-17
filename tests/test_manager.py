@@ -1,3 +1,4 @@
+import argparse
 import atexit
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
@@ -271,6 +272,199 @@ class NetworkTests(unittest.TestCase):
             full = {f"p{i}": profile(f"p{i}", i) for i in range(1, 255)}
             with self.assertRaisesRegex(ValueError, "no available guest address"):
                 cli["allocate_address"](subnet, full)
+
+    def test_network_firewall_defaults_to_bridge_mode_and_isolates_selected_guests(self):
+        uid = os.getuid()
+        network = wmruntime.Network.for_profiles(IPv4Network("192.168.233.0/24"), uid)
+        with patch("wmruntime.output", return_value=json.dumps([
+            {"addr_info": [{"local": "127.0.0.1"}, {"local": "10.97.233.161"}, {"local": "192.168.232.3"}]}
+        ])):
+            rules = wmruntime.network_firewall_rules(network, "wmt000")
+        self.assertIn("set isolated_guests", rules)
+        self.assertIn("set isolated_macs", rules)
+        self.assertIn("10.97.233.161", rules)
+        self.assertIn("192.168.232.1", rules)
+        self.assertIn("192.168.232.2", rules)
+        self.assertNotIn("192.168.232.3", rules)
+        self.assertIn('iifname "' + network.bridge + '" ct state established,related accept', rules)
+        self.assertIn('iifname "' + network.bridge + '" udp sport 68 udp dport 67 accept', rules)
+        self.assertIn('iifname "' + network.bridge + '" ip saddr @isolated_guests drop', rules)
+        # Host-initiated ADB/service replies and DHCP must be accepted before isolated drops.
+        self.assertLess(
+            rules.index('ct state established,related accept'),
+            rules.index('ip saddr @isolated_guests drop'),
+        )
+        self.assertLess(
+            rules.index('udp sport 68 udp dport 67 accept'),
+            rules.index('ip saddr @isolated_guests drop'),
+        )
+        self.assertIn('oifname "wmt000" ip saddr @isolated_guests ip daddr @host_addrs drop', rules)
+
+        first = wmruntime.Instance("wma", uid)
+        second = wmruntime.Instance("wmb", uid)
+        with TemporaryDirectory() as directory:
+            run_command = self.join_patches(directory, status=lambda candidate: (
+                ("active", "running", None) if candidate == network else ("inactive", "dead", None)))
+            network.members.mkdir()
+            with patch("wmruntime.output", return_value="[]"):
+                wmruntime.join_network(first, IPv4Interface("192.168.233.1/24"), isolated=False)
+                run_command.assert_not_called()
+                self.assertFalse((network.isolated / first.name).exists())
+
+                wmruntime.join_network(second, IPv4Interface("192.168.233.2/24"), isolated=True)
+                self.assertTrue((network.isolated / second.name).exists())
+                nft_calls = [call for call in run_command.call_args_list if call.args[:3] == ("nft", "-f", "-")]
+                self.assertEqual(len(nft_calls), 1)
+                self.assertIn("add element inet", nft_calls[0].kwargs["input"])
+                self.assertIn("192.168.233.2", nft_calls[0].kwargs["input"])
+                self.assertIn(wmruntime.guest_mac(IPv4Address("192.168.233.2")), nft_calls[0].kwargs["input"])
+
+            with patch("wmruntime.subprocess.run") as sub_run:
+                wmruntime.leave_network(second, network)
+                self.assertFalse((network.isolated / second.name).exists())
+                self.assertTrue(any(
+                    call.args == (["nft", "-f", "-"],) and "destroy element inet" in call.kwargs.get("input", "")
+                    for call in sub_run.call_args_list
+                ))
+
+    def test_host_firewall_allow_and_cleanup_manage_scoped_iptables_rule(self):
+        network = wmruntime.Network.for_profiles(IPv4Network("192.168.233.0/24"), 1000)
+        present = {"rule": False}
+
+        def fake_subproc(argv, **_kwargs):
+            if argv[:4] == ["nft", "list", "chain", "ip"]:
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if argv[:3] == ["iptables", "-C", "INPUT"]:
+                return subprocess.CompletedProcess(argv, 0 if present["rule"] else 1, b"", b"")
+            if argv[:3] == ["iptables", "-D", "INPUT"]:
+                present["rule"] = False
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            raise AssertionError(f"unexpected subprocess.run: {argv}")
+
+        def fake_run(*argv, **_kwargs):
+            if argv[:4] == ("iptables", "-I", "INPUT", "1"):
+                self.assertIn(network.bridge, argv)
+                self.assertIn(network.tag, argv)
+                present["rule"] = True
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(f"unexpected run: {argv}")
+
+        with patch("shutil.which", side_effect=lambda name: "/usr/bin/iptables" if name == "iptables" else None), \
+                patch("wmruntime.subprocess.run", side_effect=fake_subproc), \
+                patch("wmruntime.run", side_effect=fake_run):
+            wmruntime.host_firewall_allow(network)
+            self.assertTrue(present["rule"])
+            wmruntime.host_firewall_cleanup(network)
+            self.assertFalse(present["rule"])
+
+    def test_cli_bridge_default_isolate_flag_and_attach_all(self):
+        cli = runpy.run_path(str(ROOT / "wmctl"))
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = root / "profiles.toml"
+            config.write_text(FIXTURE.read_text())
+            result = run(ROOT / "wmctl", "--config", config, "add", "sandbox-box", "--disposable", "--isolate")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = run(ROOT / "wmctl", "--config", config, "add", "bridge-box", "--disposable")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            plan = json.loads(run(ROOT / "wmctl", "--config", config, "plan").stdout)
+            by_name = {row["profile"]: row for row in plan}
+            self.assertTrue(by_name["sandbox-box"]["isolated"])
+            self.assertEqual(by_name["sandbox-box"]["network_mode"], "isolated")
+            self.assertFalse(by_name["bridge-box"]["isolated"])
+            self.assertEqual(by_name["bridge-box"]["network_mode"], "bridge")
+            self.assertEqual(by_name["bridge-box"]["host_address"], "192.168.232.1")
+
+            # Verify start/restart pass isolated properly and preserve live isolation on restart.
+            _, profiles = cli["load_profiles"](config)
+            started = []
+
+            def fake_start(backend, images, address, width, height, display, adb_key, magisk,
+                           imported_stock, media_percent, play_services, isolated):
+                started.append((backend.name, isolated))
+
+            with patch("wmruntime.start", side_effect=fake_start), \
+                    patch("wmruntime.default_adb_key", return_value=root / "adb.pub"), \
+                    patch("wmruntime.systemd_status", return_value=("inactive", "dead", None)), \
+                    patch("wmruntime.record_disposable_activity"):
+                cli["start_profile"].__globals__["check_host"] = lambda _images, _profiles: [(True, "ok")]
+                cli["start_profile"].__globals__["boot_images"] = lambda _cfg, imgs, _p: imgs
+                with redirect_stdout(io.StringIO()) as out:
+                    cli["start_profile"](
+                        argparse.Namespace(command="start", config=config, headless=True, width=None,
+                                           height=None, orientation=None, percent=None, isolated=None),
+                        Path("/var/lib/waydroid/images"), profiles["bridge-box"],
+                    )
+                self.assertIn("host 192.168.232.1", out.getvalue())
+                with redirect_stdout(io.StringIO()) as out:
+                    cli["start_profile"](
+                        argparse.Namespace(command="start", config=config, headless=True, width=None,
+                                           height=None, orientation=None, percent=None, isolated=True),
+                        Path("/var/lib/waydroid/images"), profiles["bridge-box"],
+                    )
+                self.assertIn("isolated", out.getvalue())
+                self.assertEqual(started, [(profiles["bridge-box"].instance, False),
+                                           (profiles["bridge-box"].instance, True)])
+
+            # Verify attach --all attaches windowed + headless running profiles and skips stopped ones.
+            run_dir = root / "run"
+            headless_runtime = run_dir / "wma"
+            (headless_runtime / "wayland").mkdir(parents=True)
+            windowed_runtime = run_dir / "wmb"
+            windowed_runtime.mkdir(parents=True)
+
+            def fake_runtime(self_inst):
+                return run_dir / self_inst.name
+
+            statuses = {
+                "wma": ("active", "running", "192.168.233.11:5555"),
+                "wmb": ("active", "running", "192.168.233.12:5555"),
+            }
+            native_shown = []
+            popens = []
+
+            class FakeProc:
+                def __init__(self, argv, env=None):
+                    self.argv = argv
+                    self.env = env
+                    popens.append(argv)
+
+                def poll(self):
+                    return 0
+
+                def wait(self):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+            with patch.object(wmruntime.Instance, "runtime", new=property(fake_runtime)), \
+                    patch("wmruntime.wayland_socket", return_value=root / "wayland-0"), \
+                    patch("wmruntime.systemd_status",
+                          side_effect=lambda inst: statuses.get(inst.name, ("inactive", "dead", None))), \
+                    patch("wmruntime.run"), \
+                    patch("shutil.which", return_value="/usr/bin/scrcpy"), \
+                    patch("subprocess.Popen", side_effect=FakeProc):
+                cli["attach_all"].__globals__["show_native_window"] = lambda backend: native_shown.append(backend.name)
+                with redirect_stdout(io.StringIO()) as out:
+                    rc = cli["attach_all"]({
+                        "agent-1": profiles["agent-1"],
+                        "agent-2": profiles["agent-2"],
+                        "bridge-box": profiles["bridge-box"],
+                    })
+                self.assertEqual(rc, 0)
+                self.assertEqual(native_shown, ["wmb"])
+                self.assertEqual(len(popens), 1)
+                self.assertEqual(popens[0][:3], ["scrcpy", "--serial", "192.168.233.11:5555"])
+                self.assertIn("agent-1: opened scrcpy viewer", out.getvalue())
+                self.assertIn("agent-2 uses its native Wayland window", out.getvalue())
+
+            # Reject invalid attach argument combinations.
+            both = run(ROOT / "wmctl", "--config", config, "attach", "agent-1", "--all")
+            self.assertEqual(both.returncode, 2)
+            neither = run(ROOT / "wmctl", "--config", config, "attach")
+            self.assertEqual(neither.returncode, 2)
 
 
 class DisposableTests(unittest.TestCase):
@@ -912,8 +1106,24 @@ class McpTests(unittest.TestCase):
                     stall_start[name] -= 1
                     message = f"Job for wmctl-1000-{name}.service failed. Android did not boot"
                     return subprocess.CompletedProcess(command, 2, b"", message.encode())
+                if "--isolate" in command:
+                    profiles[name]["isolated"] = True
+                    profiles[name]["network_mode"] = "isolated"
+                elif "--bridge" in command:
+                    profiles[name]["isolated"] = False
+                    profiles[name]["network_mode"] = "bridge"
                 profiles[name]["state"] = "active"
                 return subprocess.CompletedProcess(command, 0, f"{name} is ready".encode(), b"")
+            if subcommand == "restart":
+                name = command[4]
+                if "--isolate" in command:
+                    profiles[name]["isolated"] = True
+                    profiles[name]["network_mode"] = "isolated"
+                elif "--bridge" in command:
+                    profiles[name]["isolated"] = False
+                    profiles[name]["network_mode"] = "bridge"
+                profiles[name]["state"] = "active"
+                return subprocess.CompletedProcess(command, 0, f"{name} restarted".encode(), b"")
             if subcommand == "stop":
                 name = command[4]
                 profiles[name]["state"] = "inactive"
@@ -921,6 +1131,7 @@ class McpTests(unittest.TestCase):
             if subcommand == "add":
                 name = command[-1]
                 index = len(profiles) + 1
+                isolated = "--isolate" in command
                 profiles[name] = {
                     "profile": name,
                     "instance": f"inst{index}",
@@ -928,6 +1139,10 @@ class McpTests(unittest.TestCase):
                     "disposable": "--disposable" in command,
                     "state": "inactive",
                     "adb_target": f"192.168.233.{10 + index}:5555",
+                    "host_address": "192.168.232.1",
+                    "gateway": "192.168.232.2",
+                    "network_mode": "isolated" if isolated else "bridge",
+                    "isolated": isolated,
                     "width": 1280,
                     "height": 720,
                     "headless": True,
@@ -965,6 +1180,10 @@ class McpTests(unittest.TestCase):
                 "disposable": name in disposable,
                 "state": "inactive",
                 "adb_target": f"192.168.233.{10 + index}:5555",
+                "host_address": "192.168.232.1",
+                "gateway": "192.168.232.2",
+                "network_mode": "bridge",
+                "isolated": False,
                 "width": 1280,
                 "height": 720,
                 "headless": True,
@@ -995,6 +1214,9 @@ class McpTests(unittest.TestCase):
 
             self.assertEqual(sorted(start_gate["entered"]), ["p1", "p2"])
             self.assertEqual(claimed["p1"].structured_content["adb_target"], "192.168.233.11:5555")
+            self.assertEqual(claimed["p1"].structured_content["host_address"], "192.168.232.1")
+            self.assertEqual(claimed["p1"].structured_content["network_mode"], "bridge")
+            self.assertFalse(claimed["p1"].structured_content["isolated"])
             self.assertEqual(claimed["p2"].structured_content["adb_target"], "192.168.233.12:5555")
 
             # Claim up to the 5-session cap and verify actions across multiple claimed profiles.
@@ -1038,6 +1260,23 @@ class McpTests(unittest.TestCase):
 
             empty = await server.call_tool("waydroid_release", {})
             self.assertEqual(empty.content[0].text, "No profile is reserved.")
+
+            # Verify isolate flag propagation in add, claim, and profile_action.
+            await server.call_tool("waydroid_add_profile", {"profile": "agy-iso", "isolate": True})
+            iso_claimed = await server.call_tool("waydroid_claim", {"profile": "agy-iso"})
+            self.assertTrue(iso_claimed.structured_content["isolated"])
+            self.assertEqual(iso_claimed.structured_content["network_mode"], "isolated")
+            iso_shell = await server.call_tool("android_shell", {"profile": "agy-iso", "command": "id"})
+            self.assertIn("agy-iso:shell -T id", iso_shell.content[0].text)
+            with self.assertRaisesRegex(ToolError, "network isolation"):
+                await server.call_tool("waydroid_claim", {"profile": "agy-iso", "isolate": False})
+            await server.call_tool("waydroid_profile_action",
+                                   {"profile": "agy-iso", "action": "restart", "isolate": False})
+            self.assertFalse(profiles["agy-iso"]["isolated"])
+            with self.assertRaisesRegex(ToolError, "Set isolate on a start or restart"):
+                await server.call_tool("waydroid_profile_action",
+                                       {"profile": "agy-iso", "action": "stop", "isolate": True})
+            await server.call_tool("waydroid_release", {"profile": "agy-iso"})
             with self.assertRaisesRegex(ToolError, "not reserved"):
                 await server.call_tool("waydroid_release", {"profile": "p6"})
 
@@ -1359,7 +1598,7 @@ class HelperTests(unittest.TestCase):
                 "address": "192.168.233.11/24", "width": 480, "height": 800, "display": "",
                 "adb_key": "", "adb_binary": "", "adb_vendor_keys": "", "magisk": True,
                 "compositor": "/usr/bin/true", "imported_stock": False, "media_percent": None,
-                "play_services": True}
+                "play_services": True, "isolated": False}
         return base | changes
 
     def test_start_request_validation_rejects_unsafe_values(self):
@@ -1372,7 +1611,7 @@ class HelperTests(unittest.TestCase):
                             {"width": 0}, {"height": "720"}, {"media_percent": 101},
                             {"disposable": True}, {"compositor": "relative/gamescope"},
                             {"compositor": "", "display": ""}, {"adb_vendor_keys": "a\nb"},
-                            {"magisk": "yes"}, {"play_services": "no"}):
+                            {"magisk": "yes"}, {"play_services": "no"}, {"isolated": "yes"}):
                 with self.subTest(changes=changes), self.assertRaises(ValueError):
                     wmruntime.validate_start_request(1000, self.request(**changes))
             with self.assertRaises(ValueError):

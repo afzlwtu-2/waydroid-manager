@@ -247,12 +247,12 @@ wmctl delete -f farm-bot                               # force-delete a non-disp
 | `wmctl doctor [PROFILE]` | Check host prerequisites without starting anything |
 | `wmctl plan [PROFILE]` | Show addresses, resolutions and paths as JSON |
 | `wmctl status [PROFILE] [--json] [--brief]` | Runtime state, image edition (`GAPPS`, `VANILLA`, or `GAPPS (Google services off)` when VANILLA images are missing; JSON `gapps` and `edition`), Android/LineageOS version and build date, Magisk version, CPU (percent of one core, sampled over 0.5 s) and RAM, live resolution, orientation, volume, ADB target, autostart. It also shows the newest Waydroid image on each channel (checked at ota.waydro.id, cached for 6 hours) and flags profiles that boot an older build. Versions are read once per boot; a stopped profile shows what its images held when a profile last ran them. `--brief` skips the CPU sample, the update check and new version queries |
-| `wmctl start\|restart PROFILE` | Boot with `--headless`/`--window`, `--width`, `--height`, `--orientation`, `--volume`, `--mute` |
+| `wmctl start\|restart PROFILE` | Boot with `--headless`/`--window`, `--width`, `--height`, `--orientation`, `--volume`, `--mute`, `--bridge`/`--isolate` |
 | `wmctl stop PROFILE` | Stop and keep Android data |
 | `wmctl logs PROFILE` | Show the profile's systemd journal |
-| `wmctl attach PROFILE` | Raise the window, or open a scrcpy viewer for a headless profile |
+| `wmctl attach PROFILE \| --all` | Raise the native window or open a scrcpy viewer for one running profile, or `--all` running profiles at once |
 | `wmctl enable\|disable PROFILE [--now]` | Turn systemd autostart on or off |
-| `wmctl add\|create PROFILE` | Register a profile (`--testing`, `--disposable`, `--gapps`, `--address`, `--adb-public-key`). New profiles boot the VANILLA image unless `--gapps` is given |
+| `wmctl add\|create PROFILE` | Register a profile (`--testing`, `--disposable`, `--gapps`, `--isolate`, `--address`, `--adb-public-key`). New profiles boot VANILLA in bridge mode unless `--gapps` or `--isolate` is given |
 | `wmctl import-stock PROFILE` | Clone your stopped stock Waydroid data into a managed profile |
 | `wmctl rename OLD NEW` | Rename and keep data, IP and instance ID |
 | `wmctl delete [-f] PROFILE` | Delete a stopped disposable profile and its data (`-f` also deletes non-disposable profiles) |
@@ -321,7 +321,8 @@ flowchart LR
 
 - **The bridge, DHCP and firewall start with the first profile and are removed after the last one stops.** A transient systemd service owns them, and its `ExecStopPost` cleans up even after a crash.
 - **Static, predictable IPs.** Each profile has a fixed address, so `adb connect 192.168.233.1:5555` always reaches the same profile.
-- **Profiles reach each other directly**, and reach the internet through user-mode NAT (`slirp4netns`). Your host's firewall, routes and existing interfaces aren't changed.
+- **Bridge mode by default (host ↔ Waydroid).** Every running profile can ping and access host services at the bridge's fixed IP (`192.168.232.1`, reported as `host_address` in `plan`, `status --json`, and MCP `waydroid_claim`), and host `127.0.0.1` loopback services at `gateway` (`192.168.232.2`). The host can ping and reach services on every Waydroid profile directly (`192.168.233.1`, `.2`, …). Pass `--isolate` (CLI `add`/`start`/`restart` or MCP `isolate=true`) to block an instance from accessing the host while keeping DHCP, internet/DNS, and host-initiated ADB working.
+- **Profiles reach each other directly**, and reach the internet through user-mode NAT (`slirp4netns`). Scoped host firewall rules for the active bridge are removed automatically when the last profile stops.
 - **Freed addresses are reused.** `wmctl add` assigns the lowest unused guest address on the subnet (starting at `.1` on an odd `/24` or `.4` on an even one), so deleting a profile returns its address to the pool for the next profile.
 - **No conflicts.** `wmctl doctor` blocks a subnet that overlaps an existing host route. The stock Waydroid network (`192.168.240.0/24`) keeps working beside it.
 
